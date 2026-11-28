@@ -683,7 +683,15 @@
           <div
             class="px-3 py-1.5 border-b border-terminal-border bg-terminal-surface flex flex-wrap items-center justify-between gap-2 select-text"
           >
-            <span class="font-bold text-terminal-secondary select-text">RH Order Book</span>
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="font-bold text-terminal-secondary select-text">RH Order Book</span>
+              <span
+                id="rhOrderBookTierAge"
+                class="text-[10px] font-mono tabular-nums text-terminal-muted select-text"
+                title="Age of the L3 tier snapshot"
+                >L3 --</span
+              >
+            </div>
             <div class="flex items-center gap-1.5 text-xs font-mono select-text">
               <select
                 id="rhObStepSelect"
@@ -712,9 +720,9 @@
             </div>
           </div>
 
-          <!-- Table Column Headers (3 columns) -->
+          <!-- Table Column Headers (4 columns) -->
           <div
-            class="grid grid-cols-3 px-3 py-1.5 text-xs uppercase font-semibold text-terminal-muted border-b border-terminal-borderSubtle bg-terminal-bg/40 tracking-wider select-text"
+            class="grid grid-cols-[1fr_1fr_1fr_0.95fr] px-3 py-1.5 text-xs uppercase font-semibold text-terminal-muted border-b border-terminal-borderSubtle bg-terminal-bg/40 tracking-wider select-text"
           >
             <div class="text-left select-text">PRICE</div>
             <div class="text-center select-text">
@@ -724,6 +732,12 @@
               >
             </div>
             <div class="text-right select-text">TOTAL</div>
+            <div
+              class="text-right select-text"
+              title="Head order owner tier. The % is the share of the level volume that belongs to paid (Premium/Plus) accounts — not the share of Standard accounts."
+            >
+              TIER / PAID
+            </div>
           </div>
 
           <!-- Asks Container (Top Half, 14 rows, filled dynamically) -->

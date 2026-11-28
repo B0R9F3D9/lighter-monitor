@@ -1,5 +1,6 @@
 import type { Env } from "../apps/bot/src/types";
 import { handleBotWebhook, setupBotCommands, runBotScheduled } from "../apps/bot/src";
+import { getAnnotatedL3 } from "../apps/bot/src/tiers/service";
 import {
   APP_VERSION,
   BUILD_HASH,
@@ -86,6 +87,62 @@ export default {
         url.pathname === "/checker/hedge/"
       ) {
         return Response.redirect(new URL("/checker", request.url).toString(), 302);
+      }
+    }
+
+    // Annotated RH L3 order book with account tiers (shared edge cache).
+    if (request.method === "GET" && url.pathname === "/api/analytics/rh/l3") {
+      const marketIdParam = url.searchParams.get("market_id");
+      const marketId = Number(marketIdParam);
+      // Market 0 is ETH on RH, so only negatives / missing values are invalid.
+      if (
+        marketIdParam === null ||
+        marketIdParam.trim() === "" ||
+        !Number.isSafeInteger(marketId) ||
+        marketId < 0
+      ) {
+        return new Response(JSON.stringify({ error: "invalid market_id" }), {
+          status: 400,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store",
+          },
+        });
+      }
+
+      const symbolParam = url.searchParams.get("symbol")?.trim().toUpperCase();
+      if (symbolParam && !/^[A-Z0-9/_-]{1,24}$/.test(symbolParam)) {
+        return new Response(JSON.stringify({ error: "invalid symbol" }), {
+          status: 400,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store",
+          },
+        });
+      }
+      const symbol = symbolParam || undefined;
+
+      try {
+        // Schema DDL stays in bot/cron startup paths; this is a public hot read.
+        const payload = await getAnnotatedL3(env, ctx, marketId, symbol);
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": payload.stale ? "no-store" : "public, max-age=2, s-maxage=3",
+          },
+        });
+      } catch (err: any) {
+        return new Response(
+          JSON.stringify({ error: err?.message || "RH tier service unavailable" }),
+          {
+            status: 503,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "no-store",
+            },
+          },
+        );
       }
     }
 

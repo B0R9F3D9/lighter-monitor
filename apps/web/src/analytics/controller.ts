@@ -18,6 +18,8 @@ import {
 } from "./math";
 import { highlightHeatmapHour, renderHourlyHeatmap } from "./heatmap";
 import { initOrderBookUI, type OrderBookUI } from "./orderbook_ui";
+import { L3Poller } from "./tier_feed";
+import type { RhTierL3Response } from "../../../shared/rh_tiers/api";
 import type {
   AnalyticsMarketPair,
   AnalyticsVenue,
@@ -60,6 +62,15 @@ const SHORT_MONTHS = [
   "Nov",
   "Dec",
 ];
+
+const L3_ACTIVITY_EVENTS = [
+  "pointerdown",
+  "keydown",
+  "wheel",
+  "touchstart",
+  "pointermove",
+  "focus",
+] as const;
 
 function formatLegendDate(timestampMs: number): string {
   const d = new Date(timestampMs);
@@ -120,6 +131,8 @@ export class AnalyticsController {
   private isCoreBookDirty = false;
   private rhBook: OrderBook | null = null;
   private coreBook: OrderBook | null = null;
+  private l3Poller: L3Poller | null = null;
+  private readonly TIER_L3_POLL_MS = 3_000;
   private lastKnownRhMid = 0;
   private lastKnownCoreMid = 0;
   private lastRenderedRhMid = 0;
@@ -192,10 +205,15 @@ export class AnalyticsController {
     this.destroy();
   };
 
+  private onUserActivity = () => {
+    this.l3Poller?.notifyActivity();
+  };
+
   private onVisibilityChange = () => {
     if (typeof document === "undefined") return;
     if (document.visibilityState === "hidden") {
       this.lastHiddenAt = Date.now();
+      this.l3Poller?.handleVisibilityChange();
       return;
     }
 
@@ -213,6 +231,7 @@ export class AnalyticsController {
 
     const forceReconnect = awayMs > 15_000 || wsDormant;
     this.wsManager?.checkHealthAndReconnect(forceReconnect);
+    this.l3Poller?.handleVisibilityChange();
 
     if (forceReconnect) {
       if (this.rhBook) {
@@ -282,6 +301,44 @@ export class AnalyticsController {
     } finally {
       this.setLoading(false);
     }
+  }
+
+  private restartTierTracking(pair: AnalyticsMarketPair | null): void {
+    this.l3Poller?.stop();
+    this.l3Poller = null;
+    this.orderBookUI?.setTierPaused(false);
+    this.orderBookUI?.setTierOverlay(null);
+
+    if (!pair) return;
+
+    this.l3Poller = new L3Poller({
+      marketId: pair.rhMarketId,
+      symbol: pair.symbol,
+      intervalMs: this.TIER_L3_POLL_MS,
+      onSnapshot: (snapshot) => this.onL3Snapshot(snapshot),
+      onError: (error) => {
+        console.warn("L3 tier snapshot failed:", error);
+      },
+      onPauseChange: (reason) => {
+        this.orderBookUI?.setTierPaused(reason === "idle");
+      },
+    });
+    this.l3Poller.start();
+  }
+
+  private onL3Snapshot(snapshot: RhTierL3Response): void {
+    if (snapshot.market_id !== this.activeRhMarketId) return;
+
+    this.orderBookUI?.setTierOverlay({
+      marketId: snapshot.market_id,
+      asOf: snapshot.as_of,
+      stale: snapshot.stale,
+      exactAsks: snapshot.asks,
+      exactBids: snapshot.bids,
+    });
+
+    this.isRhBookDirty = true;
+    this.scheduleOrderBookRaf();
   }
 
   private scheduleOrderBookRaf(): void {
@@ -567,6 +624,7 @@ export class AnalyticsController {
         this.lastRenderedCoreMid = 0;
         this.updateWsSubscriptions(null, pair);
         this.orderBookUI?.setSymbol(this.activeSymbol, pair.markPrice);
+        this.restartTierTracking(pair);
       }
       this.updateSortIndicators();
       this.renderRecents();
@@ -626,6 +684,7 @@ export class AnalyticsController {
       this.updateWsSubscriptions(prevPair, nextPair);
       this.rhBook = null;
       this.coreBook = null;
+      this.restartTierTracking(nextPair);
       this.lastKnownRhMid = nextPair.rh.markPrice;
       this.lastKnownCoreMid = nextPair.core.markPrice;
       this.lastRenderedRhMid = 0;
@@ -1920,6 +1979,7 @@ export class AnalyticsController {
       this.orderBookUI?.setSymbol(symbol, pair.markPrice);
     } else {
       this.orderBookUI?.clear(symbol);
+      this.restartTierTracking(null);
     }
     this.isRhBookDirty = false;
     this.isCoreBookDirty = false;
@@ -1929,6 +1989,7 @@ export class AnalyticsController {
       this.activeCoreMarketId = pair.coreMarketId;
       this.updateTopMarketStats(pair);
       this.updateWsSubscriptions(prevPair, pair);
+      this.restartTierTracking(pair);
       this.rhBook = null;
       this.coreBook = null;
       this.lastKnownRhMid = pair.rh.markPrice;
@@ -2974,6 +3035,10 @@ export class AnalyticsController {
     // Tab visibility & bfcache restoration
     document.addEventListener("visibilitychange", this.onVisibilityChange);
     window.addEventListener("pageshow", this.onPageShow);
+
+    for (const event of L3_ACTIVITY_EVENTS) {
+      window.addEventListener(event, this.onUserActivity, { passive: true });
+    }
   }
 
   public destroy(): void {
@@ -2983,11 +3048,16 @@ export class AnalyticsController {
     window.removeEventListener("beforeunload", this.onBeforeUnload);
     document.removeEventListener("visibilitychange", this.onVisibilityChange);
     window.removeEventListener("pageshow", this.onPageShow);
+    for (const event of L3_ACTIVITY_EVENTS) {
+      window.removeEventListener(event, this.onUserActivity);
+    }
 
     if (this.realtimeThrottleTimer !== null) {
       clearTimeout(this.realtimeThrottleTimer);
       this.realtimeThrottleTimer = null;
     }
+    this.l3Poller?.stop();
+    this.l3Poller = null;
     if (this.wsManager) {
       this.wsManager.disconnectAll();
       this.wsManager = null;

@@ -108,3 +108,45 @@ CREATE TABLE IF NOT EXISTS spread_symbol_mutes (
     PRIMARY KEY (telegram_id, symbol)
 );
 
+
+-- 9. RH Lighter account tiers (tier registry, shared across markets)
+CREATE TABLE IF NOT EXISTS rh_tier_accounts (
+    account_index TEXT PRIMARY KEY,
+    tier TEXT NOT NULL DEFAULT 'unknown',
+    l1_address TEXT,
+    maker_rate REAL,
+    maker_updated_at INTEGER,
+    taker_rate REAL,
+    taker_updated_at INTEGER,
+    zero_streak INTEGER NOT NULL DEFAULT 0,
+    trades_count INTEGER NOT NULL DEFAULT 0,
+    needs_l1_lookup INTEGER NOT NULL DEFAULT 0,
+    l1_checked_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_rh_tier_accounts_l1
+    ON rh_tier_accounts(l1_address)
+    WHERE l1_address IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_rh_tier_accounts_l1_queue
+    ON rh_tier_accounts(needs_l1_lookup DESC, l1_checked_at ASC)
+    WHERE l1_address IS NULL;
+
+CREATE TABLE IF NOT EXISTS rh_tier_l1 (
+    l1_address TEXT PRIMARY KEY,
+    tier TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rh_tier_markets (
+    market_id INTEGER PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    last_trade_id TEXT,
+    last_trades_at INTEGER NOT NULL DEFAULT 0,
+    last_viewed_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_rh_tier_markets_poll
+    ON rh_tier_markets(last_viewed_at DESC, last_trades_at ASC);

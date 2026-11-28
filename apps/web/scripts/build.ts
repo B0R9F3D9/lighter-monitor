@@ -104,6 +104,7 @@ function computeWebHash(): string {
   walk(path.resolve(webDir, "src"));
   walk(path.resolve(webDir, "app"));
   walk(path.resolve(webDir, "public"));
+  walk(path.resolve(webDir, "../shared"));
   if (fs.existsSync(path.resolve(webDir, "vite.config.ts"))) {
     hash.update(fs.readFileSync(path.resolve(webDir, "vite.config.ts")));
   }

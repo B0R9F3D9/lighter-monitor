@@ -1,4 +1,12 @@
 import type { FlatOrderBookSide, OrderBook } from "../shared/orderbook";
+import {
+  bucketKey,
+  bucketPercent,
+  DEFAULT_SAFE_FRACTION,
+  rollupL3Buckets,
+  type L3Bucket,
+} from "../../../shared/rh_tiers/l3";
+import type { Tier } from "../../../shared/rh_tiers/tiers";
 
 export const MAX_DEPTH = 15;
 export const VISIBLE_ROWS = MAX_DEPTH;
@@ -22,10 +30,28 @@ export interface OrderBookRowUi {
   priceEl: HTMLElement;
   sizeEl: HTMLElement;
   totalEl: HTMLElement;
+  tierEl: HTMLElement | null;
   prevPrice: string;
   prevSize: string;
   prevTotal: string;
+  prevTier: string;
+  prevTierClass: string;
   prevBg: string;
+  tierBucket?: L3Bucket;
+}
+
+export interface TierOverlaySnapshot {
+  marketId: number;
+  asOf: number;
+  stale?: boolean;
+  exactAsks: L3Bucket[];
+  exactBids: L3Bucket[];
+}
+
+interface TierOverlayState {
+  raw: TierOverlaySnapshot;
+  asks: Map<string, L3Bucket>;
+  bids: Map<string, L3Bucket>;
 }
 
 export interface SingleBookUi {
@@ -57,6 +83,10 @@ export interface SingleBookUi {
   midPrice: number;
   prevSpreadUsd: string;
   prevSpreadPct: string;
+  tierOverlay: TierOverlayState | null;
+  tierAgeEl: HTMLElement | null;
+  prevTierAge: string;
+  tierPaused: boolean;
 }
 
 export interface SweepMetrics {
@@ -81,6 +111,9 @@ export interface OrderBookUI {
   renderCore(book: OrderBook | null, force?: boolean): void;
   renderBoth(rhBook: OrderBook | null, coreBook: OrderBook | null, force?: boolean): void;
   setSymbol(symbol: string, markPrice?: number): void;
+  setTierOverlay(snapshot: TierOverlaySnapshot | null): void;
+  refreshTierOverlay(): void;
+  setTierPaused(paused: boolean): void;
   clear(symbol?: string): void;
   destroy(): void;
   getSettings(): OrderBookSettings;
@@ -92,6 +125,8 @@ let sharedOrderBookTooltip: {
   distBpsEl: HTMLElement;
   avgPriceEl: HTMLElement;
   totalFillEl: HTMLElement;
+  tierEl: HTMLElement;
+  tierRowEl: HTMLElement;
 } | null = null;
 
 export function getOrCreateOrderBookTooltip(): NonNullable<typeof sharedOrderBookTooltip> {
@@ -106,8 +141,17 @@ export function getOrCreateOrderBookTooltip(): NonNullable<typeof sharedOrderBoo
       const distBpsEl = existing.querySelector("#obTipDistBps") as HTMLElement;
       const avgPriceEl = existing.querySelector("#obTipAvgPrice") as HTMLElement;
       const totalFillEl = existing.querySelector("#obTipTotalFill") as HTMLElement;
-      if (distBpsEl && avgPriceEl && totalFillEl) {
-        sharedOrderBookTooltip = { container: existing, distBpsEl, avgPriceEl, totalFillEl };
+      const tierEl = existing.querySelector("#obTipTier") as HTMLElement;
+      const tierRowEl = existing.querySelector("#obTipTierRow") as HTMLElement;
+      if (distBpsEl && avgPriceEl && totalFillEl && tierEl && tierRowEl) {
+        sharedOrderBookTooltip = {
+          container: existing,
+          distBpsEl,
+          avgPriceEl,
+          totalFillEl,
+          tierEl,
+          tierRowEl,
+        };
         return sharedOrderBookTooltip;
       }
       existing.remove();
@@ -129,6 +173,10 @@ export function getOrCreateOrderBookTooltip(): NonNullable<typeof sharedOrderBoo
           <span class="text-terminal-muted text-xs uppercase tracking-wider">Avg. Price</span>
           <span id="obTipAvgPrice" class="text-white font-bold tabular-nums">--</span>
         </div>
+        <div id="obTipTierRow" class="flex items-center justify-between gap-4">
+          <span class="text-terminal-muted text-xs uppercase tracking-wider">Level Tier</span>
+          <span id="obTipTier" class="text-white font-bold tabular-nums">--</span>
+        </div>
         <div class="flex items-center justify-between gap-4 border-t border-terminal-borderSubtle pt-1 mt-0.5">
           <span class="text-terminal-muted text-xs uppercase tracking-wider">Total Fill</span>
           <span id="obTipTotalFill" class="text-terminal-accent font-bold tabular-nums">--</span>
@@ -141,8 +189,17 @@ export function getOrCreateOrderBookTooltip(): NonNullable<typeof sharedOrderBoo
     const distBpsEl = container.querySelector("#obTipDistBps") as HTMLElement;
     const avgPriceEl = container.querySelector("#obTipAvgPrice") as HTMLElement;
     const totalFillEl = container.querySelector("#obTipTotalFill") as HTMLElement;
+    const tierEl = container.querySelector("#obTipTier") as HTMLElement;
+    const tierRowEl = container.querySelector("#obTipTierRow") as HTMLElement;
 
-    sharedOrderBookTooltip = { container, distBpsEl, avgPriceEl, totalFillEl };
+    sharedOrderBookTooltip = {
+      container,
+      distBpsEl,
+      avgPriceEl,
+      totalFillEl,
+      tierEl,
+      tierRowEl,
+    };
 
     const hideTip = () => {
       if (sharedOrderBookTooltip) {
@@ -168,10 +225,18 @@ export function hideOrderBookTooltip(): void {
 
 export function getStepDecimals(step: number): number {
   if (!step || !isFinite(step) || step <= 0) return 2;
+
   const s = step.toString();
+  const exponentMatch = /e-(\d+)$/i.exec(s);
+  if (exponentMatch) {
+    const mantissa = s.slice(0, exponentMatch.index);
+    const mantissaDecimals = mantissa.includes(".") ? mantissa.split(".")[1]!.length : 0;
+    return Math.min(12, Number(exponentMatch[1]) + mantissaDecimals);
+  }
+
   const dot = s.indexOf(".");
   if (dot === -1) return 0;
-  return Math.min(8, s.length - dot - 1);
+  return Math.min(12, s.length - dot - 1);
 }
 
 export function roundPriceToStep(
@@ -353,10 +418,16 @@ export function formatUsdWithCommas(val: number): string {
   return "$" + intPart + "." + parts[1];
 }
 
-function createRowElement(venue: "rh" | "core", isAsk: boolean, domRow: number): OrderBookRowUi {
+function createRowElement(
+  venue: "rh" | "core",
+  isAsk: boolean,
+  domRow: number,
+  withTier: boolean = false,
+): OrderBookRowUi {
   const rowEl = document.createElement("div");
-  rowEl.className =
-    "ob-level-row grid grid-cols-3 px-3 py-0.5 items-center text-xs font-mono leading-tight cursor-default tabular-nums select-text border-l-2 border-transparent transition-colors";
+  rowEl.className = withTier
+    ? "ob-level-row grid grid-cols-[1fr_1fr_1fr_0.95fr] px-3 py-0.5 items-center text-xs font-mono leading-tight cursor-default tabular-nums select-text border-l-2 border-transparent transition-colors"
+    : "ob-level-row grid grid-cols-3 px-3 py-0.5 items-center text-xs font-mono leading-tight cursor-default tabular-nums select-text border-l-2 border-transparent transition-colors";
   rowEl.dataset.venue = venue;
   rowEl.dataset.isAsk = isAsk ? "true" : "false";
   rowEl.dataset.domRow = String(domRow);
@@ -379,15 +450,28 @@ function createRowElement(venue: "rh" | "core", isAsk: boolean, domRow: number):
   rowEl.appendChild(sizeEl);
   rowEl.appendChild(totalEl);
 
+  let tierEl: HTMLElement | null = null;
+  if (withTier) {
+    tierEl = document.createElement("span");
+    tierEl.className =
+      "pl-1 text-right text-[10px] text-terminal-muted font-medium tabular-nums truncate";
+    tierEl.textContent = "—";
+    rowEl.appendChild(tierEl);
+  }
+
   return {
     rowEl,
     priceEl,
     sizeEl,
     totalEl,
+    tierEl,
     prevPrice: "—",
     prevSize: "—",
     prevTotal: "—",
+    prevTier: "—",
+    prevTierClass: "text-terminal-muted",
     prevBg: "",
+    tierBucket: undefined,
   };
 }
 
@@ -404,6 +488,15 @@ function clearRow(row: OrderBookRowUi): void {
     row.totalEl.textContent = "—";
     row.prevTotal = "—";
   }
+  if (row.prevTier !== "—" && row.tierEl) {
+    row.tierEl.textContent = "—";
+    row.tierEl.title = "";
+    row.prevTier = "—";
+    row.tierEl.className =
+      "pl-1 text-right text-[10px] text-terminal-muted font-medium tabular-nums truncate";
+    row.prevTierClass = "text-terminal-muted";
+  }
+  row.tierBucket = undefined;
   if (row.prevBg !== "") {
     row.rowEl.style.background = "";
     row.prevBg = "";
@@ -507,6 +600,39 @@ function positionTooltip(
   tip.container.style.opacity = "1";
 }
 
+function describeLevelTier(bucket: L3Bucket | undefined): { text: string; tone: string } {
+  if (!bucket || bucket.totalUsd <= 0) {
+    return { text: "—", tone: "text-terminal-muted" };
+  }
+
+  const paidPct = bucketPercent(bucket.paidUsd, bucket.totalUsd);
+  if (paidPct <= 0.5) {
+    // "FREE" only when the whole level is confirmed Standard. Unknown accounts
+    // have not shown a fee yet, so calling them free would be misleading.
+    if (bucket.unknownUsd > 0) {
+      return { text: TIER_LABEL.unknown, tone: TIER_COLOR_CLASS.unknown };
+    }
+    if (bucket.systemUsd > 0) {
+      return { text: TIER_LABEL.system, tone: TIER_COLOR_CLASS.system };
+    }
+    return { text: "FREE", tone: "text-terminal-muted" };
+  }
+
+  // Describe the paid composition, not just the first order in the FIFO queue:
+  // a tiny Standard head in front of a 99% Premium wall must still read PREM.
+  const paidTier: Tier = bucket.premiumUsd >= bucket.plusUsd ? "premium" : "plus";
+  const paidLabel = TIER_LABEL[paidTier];
+  const pct = Math.round(paidPct);
+  const pctText = pct >= 100 ? "" : ` ${pct}%`;
+  const headIsPaid = bucket.headTier === "premium" || bucket.headTier === "plus";
+  const headNote = headIsPaid ? "" : ` · ${TIER_LABEL[bucket.headTier]} head`;
+
+  return {
+    text: `${paidLabel}${pctText}${headNote}`,
+    tone: TIER_COLOR_CLASS[paidTier],
+  };
+}
+
 function updateTooltipForHover(
   ui: SingleBookUi,
   hover: HoverState,
@@ -528,13 +654,172 @@ function updateTooltipForHover(
   const metrics = calculateSweepMetrics(hover.bucketIdx, prices, cumBase, cumUsd, ui.midPrice);
   const tip = getOrCreateOrderBookTooltip();
 
+  const price = prices[hover.bucketIdx] ?? 0;
+  const tierBucket = ui.tierOverlay
+    ? (hover.isAsk ? ui.tierOverlay.asks : ui.tierOverlay.bids).get(bucketKey(price, tickStep))
+    : undefined;
+  const levelTier = describeLevelTier(tierBucket);
+
   const priceDecimals = Math.max(2, getStepDecimals(tickStep));
   tip.distBpsEl.textContent = `${metrics.distanceBps.toFixed(2)} bps (${metrics.distancePct.toFixed(3)}%)`;
   tip.avgPriceEl.textContent = `$${formatFastPrice(metrics.avgPrice, priceDecimals)}`;
   tip.totalFillEl.textContent = `${formatUsdWithCommas(metrics.fillUsd)} (${formatFastSize(metrics.fillBase, 4)} ${symbol})`;
+  tip.tierRowEl.style.display = hover.venue === "rh" ? "flex" : "none";
+  tip.tierEl.textContent = levelTier.text;
+  tip.tierEl.className = `${levelTier.tone} font-bold tabular-nums`;
 
   positionTooltip(tip, hover.rowEl, ui.cardEl);
   applySweepHighlight(ui, hover.isAsk, hover.domRow, depth, actualCount);
+}
+
+const TIER_LABEL: Record<Tier, string> = {
+  premium: "PREM",
+  plus: "PLUS",
+  standard: "STD",
+  system: "SYS",
+  unknown: "UNK",
+};
+
+const TIER_TITLE: Record<Tier, string> = {
+  premium: "PREMIUM",
+  plus: "PLUS",
+  standard: "STANDARD (0 fee)",
+  system: "SYSTEM (protocol/LLP)",
+  unknown: "UNKNOWN (fees not observed yet)",
+};
+
+const TIER_COLOR_CLASS: Record<Tier, string> = {
+  premium: "text-terminal-amber",
+  plus: "text-terminal-emerald",
+  standard: "text-terminal-muted",
+  system: "text-terminal-muted",
+  unknown: "text-terminal-secondary",
+};
+
+const TIER_BASE_CLASS = "pl-1 text-right text-[10px] font-medium tabular-nums truncate";
+
+export function formatTierAge(ageMs: number): string {
+  if (!Number.isFinite(ageMs) || ageMs < 0) return "--";
+  const seconds = ageMs / 1000;
+  if (seconds < 10) return `${seconds.toFixed(1)}s`;
+  if (seconds < 60) return `${Math.round(seconds)}s`;
+  return `${Math.round(seconds / 60)}m`;
+}
+
+function updateTierAge(ui: SingleBookUi, now: number): void {
+  const overlay = ui.tierOverlay;
+  const el = ui.tierAgeEl;
+  if (!el) return;
+
+  let text = "L3 --";
+  let tone = "text-terminal-muted";
+
+  if (ui.tierPaused) {
+    text = "L3 paused";
+    tone = "text-terminal-muted";
+    const title = "L3 tier polling paused due to inactivity — move mouse or click to resume";
+    if (el.title !== title) el.title = title;
+  } else {
+    if (el.title !== "") el.title = "";
+    if (overlay) {
+      const ageMs = Math.max(0, now - overlay.raw.asOf);
+      const stale = overlay.raw.stale === true || ageMs > 15_000;
+      text = stale ? "L3 stale" : `L3 ${formatTierAge(ageMs)}`;
+      tone = stale ? "text-terminal-amber" : "text-terminal-muted";
+    }
+  }
+
+  if (ui.prevTierAge !== text) {
+    el.textContent = text;
+    ui.prevTierAge = text;
+  }
+  const className = `text-[10px] font-mono tabular-nums ${tone}`;
+  if (el.className !== className) el.className = className;
+}
+
+function clearTierCell(row: OrderBookRowUi): void {
+  row.tierBucket = undefined;
+  const tierEl = row.tierEl;
+  if (!tierEl) return;
+  if (row.prevTier === "—" && tierEl.textContent === "—") return;
+
+  tierEl.textContent = "—";
+  tierEl.title = "No L3 tier data for this level";
+  tierEl.className = `${TIER_BASE_CLASS} text-terminal-muted`;
+  row.prevTier = "—";
+  row.prevTierClass = "text-terminal-muted";
+}
+
+function applyTierToRow(
+  row: OrderBookRowUi,
+  bucket: L3Bucket | undefined,
+  asOf: number,
+  now: number,
+  staleFlag: boolean,
+): void {
+  const tierEl = row.tierEl;
+  if (!tierEl) return;
+
+  if (!bucket) {
+    clearTierCell(row);
+    return;
+  }
+
+  row.tierBucket = bucket;
+  const paidPct = bucketPercent(bucket.paidUsd, bucket.totalUsd);
+  const premiumPct = bucketPercent(bucket.premiumUsd, bucket.totalUsd);
+  const plusPct = bucketPercent(bucket.plusUsd, bucket.totalUsd);
+  const standardPct = bucketPercent(bucket.standardUsd, bucket.totalUsd);
+  const unknownPct = bucketPercent(bucket.unknownUsd + bucket.systemUsd, bucket.totalUsd);
+  const roundedPaidPct = Math.round(paidPct);
+  // Do not render "STD 0%" / "UNK 0%": the percentage is the paid (Premium +
+  // Plus) share, not the Standard share, so 0% only adds confusion.
+  const text =
+    roundedPaidPct > 0
+      ? `${TIER_LABEL[bucket.headTier]} ${roundedPaidPct}%`
+      : TIER_LABEL[bucket.headTier];
+  const ageMs = Math.max(0, now - asOf);
+  const stale = staleFlag || ageMs > 15_000;
+  const colorClass = stale ? "text-terminal-muted" : TIER_COLOR_CLASS[bucket.headTier];
+
+  if (row.prevTier !== text || row.prevTierClass !== colorClass) {
+    tierEl.textContent = text;
+    tierEl.className = `${TIER_BASE_CLASS} ${colorClass}`;
+    row.prevTier = text;
+    row.prevTierClass = colorClass;
+  }
+
+  const title =
+    `Head #${bucket.headAccount} ${TIER_TITLE[bucket.headTier]} · ` +
+    `paid share ${paidPct.toFixed(1)}% · prem ${premiumPct.toFixed(1)}% · ` +
+    `plus ${plusPct.toFixed(1)}% · std ${standardPct.toFixed(1)}% · ` +
+    `unk+sys ${unknownPct.toFixed(1)}% · ` +
+    `lead $${formatUsdWithCommas(bucket.leadPaidUsd).slice(1)} ` +
+    `(${formatFastSize(bucket.leadPaidBase, 4)}) · ` +
+    `safe@${Math.round(DEFAULT_SAFE_FRACTION * 100)}% ` +
+    `$${formatUsdWithCommas(bucket.leadPaidUsd * DEFAULT_SAFE_FRACTION).slice(1)} · ` +
+    `${bucket.orderCount} order(s) · ` +
+    `L3 ${formatTierAge(ageMs)} old${stale ? " (stale)" : ""}`;
+
+  if (tierEl.title !== title) tierEl.title = title;
+}
+
+function refreshTierRowAge(ui: SingleBookUi, now: number): void {
+  if (ui.tierPaused) return;
+  const overlay = ui.tierOverlay;
+  if (!overlay) return;
+
+  const stale = overlay.raw.stale === true;
+  for (const row of ui.asksRows) {
+    if (row.tierBucket) {
+      applyTierToRow(row, row.tierBucket, overlay.raw.asOf, now, stale);
+    }
+  }
+  for (const row of ui.bidsRows) {
+    if (row.tierBucket) {
+      applyTierToRow(row, row.tierBucket, overlay.raw.asOf, now, stale);
+    }
+  }
 }
 
 function renderSide(
@@ -550,6 +835,10 @@ function renderSide(
   aggCumBase: Float64Array,
   aggCumUsd: Float64Array,
   force = false,
+  tierBuckets: ReadonlyMap<string, L3Bucket> | null = null,
+  tierAsOf: number = 0,
+  tierStale: boolean = false,
+  now: number = Date.now(),
 ): number {
   const rawCount = aggregateLevels(
     side,
@@ -612,6 +901,14 @@ function renderSide(
         row.prevTotal = tStr;
       }
 
+      if (tierBuckets) {
+        // Use the same key function that built the overlay map; the formatted
+        // price string can differ for large prices or tiny tick steps.
+        applyTierToRow(row, tierBuckets.get(bucketKey(price, tickStep)), tierAsOf, now, tierStale);
+      } else {
+        clearTierCell(row);
+      }
+
       if (maxCumTotal > 0 && size > 0) {
         const sizePct = Math.min(100, Math.max(0, (size / maxCumTotal) * 100));
         const totalPct = Math.min(100, Math.max(sizePct, (cumTotal / maxCumTotal) * 100));
@@ -650,6 +947,12 @@ function renderSide(
       if (force || row.prevTotal !== tStr) {
         row.totalEl.textContent = tStr;
         row.prevTotal = tStr;
+      }
+
+      if (tierBuckets) {
+        applyTierToRow(row, tierBuckets.get(bucketKey(price, tickStep)), tierAsOf, now, tierStale);
+      } else {
+        clearTierCell(row);
       }
 
       if (maxCumTotal > 0 && size > 0) {
@@ -730,6 +1033,7 @@ function renderSingleBook(
       hideOrderBookTooltip();
       clearSweepHighlight(ui);
     }
+    updateTierAge(ui, Date.now());
     return;
   }
 
@@ -754,6 +1058,9 @@ function renderSingleBook(
     ui.asksCumBase,
     ui.asksCumUsd,
     force,
+    ui.tierOverlay?.asks ?? null,
+    ui.tierOverlay?.raw.asOf ?? 0,
+    ui.tierOverlay?.raw.stale === true,
   );
 
   ui.bidsActualCount = renderSide(
@@ -769,6 +1076,9 @@ function renderSingleBook(
     ui.bidsCumBase,
     ui.bidsCumUsd,
     force,
+    ui.tierOverlay?.bids ?? null,
+    ui.tierOverlay?.raw.asOf ?? 0,
+    ui.tierOverlay?.raw.stale === true,
   );
 
   const spread = calculateSpread(bestBid, bestAsk);
@@ -796,6 +1106,8 @@ function renderSingleBook(
       ui.prevSpreadPct = "--%";
     }
   }
+
+  updateTierAge(ui, Date.now());
 
   // Reactive hover update for HFT ticks
   if (hoverState && hoverState.venue === ui.venue) {
@@ -889,6 +1201,10 @@ export function initOrderBookUI(initialSymbol: string, initialMarkPrice = 100): 
     midPrice: 0,
     prevSpreadUsd: "--",
     prevSpreadPct: "--%",
+    tierOverlay: null,
+    tierAgeEl: document.getElementById("rhOrderBookTierAge"),
+    prevTierAge: "",
+    tierPaused: false,
   };
 
   const coreUi: SingleBookUi = {
@@ -920,13 +1236,17 @@ export function initOrderBookUI(initialSymbol: string, initialMarkPrice = 100): 
     midPrice: 0,
     prevSpreadUsd: "--",
     prevSpreadPct: "--%",
+    tierOverlay: null,
+    tierAgeEl: null,
+    prevTierAge: "",
+    tierPaused: false,
   };
 
   // Pre-create pooled DOM rows up to MAX_DEPTH = 15
   if (rhAsksContainer) {
     rhAsksContainer.innerHTML = "";
     for (let i = 0; i < MAX_DEPTH; i++) {
-      const r = createRowElement("rh", true, i);
+      const r = createRowElement("rh", true, i, true);
       rhUi.asksRows.push(r);
       rhAsksContainer.appendChild(r.rowEl);
     }
@@ -935,7 +1255,7 @@ export function initOrderBookUI(initialSymbol: string, initialMarkPrice = 100): 
   if (rhBidsContainer) {
     rhBidsContainer.innerHTML = "";
     for (let i = 0; i < MAX_DEPTH; i++) {
-      const r = createRowElement("rh", false, i);
+      const r = createRowElement("rh", false, i, true);
       rhUi.bidsRows.push(r);
       rhBidsContainer.appendChild(r.rowEl);
     }
@@ -964,10 +1284,50 @@ export function initOrderBookUI(initialSymbol: string, initialMarkPrice = 100): 
   updateRowVisibility(coreUi.asksRows, settings.depth);
   updateRowVisibility(coreUi.bidsRows, settings.depth);
 
+  const rebuildTierOverlay = () => {
+    const overlay = rhUi.tierOverlay;
+    if (!overlay) return;
+
+    const { raw } = overlay;
+    const askBuckets = rollupL3Buckets(raw.exactAsks, true, settings.tickStep, MAX_DEPTH + 15);
+    const bidBuckets = rollupL3Buckets(raw.exactBids, false, settings.tickStep, MAX_DEPTH + 15);
+
+    const asks = new Map<string, L3Bucket>();
+    for (const bucket of askBuckets) asks.set(bucketKey(bucket.price, settings.tickStep), bucket);
+    const bids = new Map<string, L3Bucket>();
+    for (const bucket of bidBuckets) bids.set(bucketKey(bucket.price, settings.tickStep), bucket);
+
+    overlay.asks = asks;
+    overlay.bids = bids;
+  };
+
   let currentSymbol = initialSymbol;
   let cachedRhBook: OrderBook | null = null;
   let cachedCoreBook: OrderBook | null = null;
   let activeHoverState: HoverState | null = null;
+  let tierAgeTimer: ReturnType<typeof setInterval> | null = null;
+
+  const stopTierAgeTimer = () => {
+    if (tierAgeTimer !== null) {
+      clearInterval(tierAgeTimer);
+      tierAgeTimer = null;
+    }
+  };
+
+  const startTierAgeTimer = () => {
+    if (tierAgeTimer !== null || typeof setInterval !== "function") return;
+    if (rhUi.tierPaused) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    tierAgeTimer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      const now = Date.now();
+      // Rows already receive a fresh tier bucket during the normal render.
+      // Recompute them only once per second for the stale/age transition.
+      refreshTierRowAge(rhUi, now);
+      updateTierAge(rhUi, now);
+    }, 1_000);
+    (tierAgeTimer as { unref?: () => void }).unref?.();
+  };
 
   const updateBadges = () => {
     const badgeText = settings.unit === "usd" ? "USD" : currentSymbol;
@@ -1080,6 +1440,7 @@ export function initOrderBookUI(initialSymbol: string, initialMarkPrice = 100): 
     } catch {}
     if (rhStepSelect) rhStepSelect.value = String(newStep);
     if (coreStepSelect) coreStepSelect.value = String(newStep);
+    rebuildTierOverlay();
     renderSingleBook(rhUi, cachedRhBook, settings, currentSymbol, activeHoverState, true);
     renderSingleBook(coreUi, cachedCoreBook, settings, currentSymbol, activeHoverState, true);
   };
@@ -1208,6 +1569,44 @@ export function initOrderBookUI(initialSymbol: string, initialMarkPrice = 100): 
       updateBadges();
       api.clear(symbol);
     },
+    setTierOverlay(snapshot: TierOverlaySnapshot | null): void {
+      if (!snapshot) {
+        stopTierAgeTimer();
+        rhUi.tierOverlay = null;
+        for (const row of rhUi.asksRows) clearTierCell(row);
+        for (const row of rhUi.bidsRows) clearTierCell(row);
+        updateTierAge(rhUi, Date.now());
+        return;
+      }
+      rhUi.tierOverlay = {
+        raw: snapshot,
+        asks: new Map(),
+        bids: new Map(),
+      };
+      rebuildTierOverlay();
+      updateTierAge(rhUi, Date.now());
+      startTierAgeTimer();
+    },
+    setTierPaused(paused: boolean): void {
+      rhUi.tierPaused = paused;
+      const opacity = paused ? "0.45" : "";
+      for (const row of rhUi.asksRows) {
+        if (row.tierEl) row.tierEl.style.opacity = opacity;
+      }
+      for (const row of rhUi.bidsRows) {
+        if (row.tierEl) row.tierEl.style.opacity = opacity;
+      }
+
+      if (paused || (typeof document !== "undefined" && document.visibilityState === "hidden")) {
+        stopTierAgeTimer();
+      } else if (rhUi.tierOverlay) {
+        startTierAgeTimer();
+      }
+      updateTierAge(rhUi, Date.now());
+    },
+    refreshTierOverlay(): void {
+      rebuildTierOverlay();
+    },
     clear(symbol?: string): void {
       if (symbol) {
         currentSymbol = symbol;
@@ -1217,8 +1616,11 @@ export function initOrderBookUI(initialSymbol: string, initialMarkPrice = 100): 
       }
       activeHoverState = null;
       hideOrderBookTooltip();
+      stopTierAgeTimer();
       cachedRhBook = null;
       cachedCoreBook = null;
+      rhUi.tierOverlay = null;
+      updateTierAge(rhUi, Date.now());
       clearSingleBook(rhUi, settings.depth);
       clearSingleBook(coreUi, settings.depth);
       setSingleBookLoading(rhUi, true);
@@ -1227,6 +1629,8 @@ export function initOrderBookUI(initialSymbol: string, initialMarkPrice = 100): 
     destroy(): void {
       activeHoverState = null;
       hideOrderBookTooltip();
+      stopTierAgeTimer();
+      rhUi.tierOverlay = null;
       clearSingleBook(rhUi, settings.depth);
       clearSingleBook(coreUi, settings.depth);
     },

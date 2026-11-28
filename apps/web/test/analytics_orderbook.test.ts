@@ -14,6 +14,13 @@ import {
   MAX_DEPTH,
 } from "../src/analytics/orderbook_ui";
 import { createEmptyBook, updateBookFromWs, FlatOrderBookSide } from "../src/shared/orderbook";
+import { buildL3Buckets, type TierResolver } from "../../shared/rh_tiers/l3";
+
+const overlayTierResolver: TierResolver = (account) => {
+  if (account === "1") return "premium";
+  if (account === "2") return "plus";
+  return "standard";
+};
 
 function createMockElement(tag: string = "div"): any {
   const children: any[] = [];
@@ -555,6 +562,7 @@ describe("Analytics OrderBook UI & In-Memory Math", () => {
 
       elementsMap["rhOrderBookLoadingOverlay"] = createMockElement("div");
       elementsMap["rhOrderBookLoadingMessage"] = createMockElement("span");
+      elementsMap["rhOrderBookTierAge"] = createMockElement("span");
       elementsMap["coreOrderBookLoadingOverlay"] = createMockElement("div");
       elementsMap["coreOrderBookLoadingMessage"] = createMockElement("span");
 
@@ -696,6 +704,174 @@ describe("Analytics OrderBook UI & In-Memory Math", () => {
       expect(elementsMap["rhOrderBookSpreadUsd"].textContent).toBe("0.10");
       expect(elementsMap["rhOrderBookSpreadPct"].textContent).toContain("%");
       expect(bestAskRow.className).toContain("select-text");
+    });
+
+    it("overlays L3 tier composition on RH rows without replacing L2 sizes", () => {
+      const ui = initOrderBookUI("AAPL");
+      const book = createEmptyBook(1);
+
+      updateBookFromWs(
+        book,
+        {
+          asks: [
+            { price: 150.1, size: 10 },
+            { price: 150.2, size: 20 },
+          ],
+          bids: [{ price: 150.0, size: 5 }],
+        },
+        true,
+      );
+
+      const exactAsks = buildL3Buckets(
+        [
+          { price: 150.1, base: 10, usd: 1501, orderIndex: 1, account: "1" },
+          { price: 150.2, base: 20, usd: 3004, orderIndex: 2, account: "2" },
+        ],
+        true,
+        0,
+        overlayTierResolver,
+      );
+      const exactBids = buildL3Buckets(
+        [{ price: 150.0, base: 5, usd: 750, orderIndex: 3, account: "3" }],
+        false,
+        0,
+        overlayTierResolver,
+      );
+
+      ui.renderRh(book);
+      ui.setTierOverlay({
+        marketId: 1,
+        asOf: Date.now(),
+        exactAsks,
+        exactBids,
+      });
+      ui.renderRh(book, true);
+
+      const asksContainer = elementsMap["rhOrderBookAsks"];
+      const bidsContainer = elementsMap["rhOrderBookBids"];
+      const bestAskRow = asksContainer.children[MAX_DEPTH - 1];
+      const secondAskRow = asksContainer.children[MAX_DEPTH - 2];
+      const bestBidRow = bidsContainer.children[0];
+
+      expect(bestAskRow.children[3].textContent).toBe("PREM 100%");
+      expect(secondAskRow.children[3].textContent).toBe("PLUS 100%");
+      expect(bestBidRow.children[3].textContent).toBe("STD");
+
+      // L2 sizes stay authoritative.
+      expect(bestAskRow.children[1].textContent).toBe("10.0000");
+      expect(secondAskRow.children[1].textContent).toBe("20.0000");
+      expect(bestBidRow.children[1].textContent).toBe("5.0000");
+      expect(elementsMap["rhOrderBookTierAge"].textContent).toContain("L3");
+
+      ui.setTierPaused(true);
+      expect(elementsMap["rhOrderBookTierAge"].textContent).toBe("L3 paused");
+      expect(elementsMap["rhOrderBookTierAge"].title).toContain("paused");
+      expect(bestAskRow.children[3].style.opacity).toBe("0.45");
+
+      ui.setTierPaused(false);
+      expect(elementsMap["rhOrderBookTierAge"].textContent).toContain("L3");
+      expect(bestAskRow.children[3].style.opacity).toBe("");
+
+      // Clearing the overlay must immediately clear stale tier badges.
+      ui.setTierOverlay(null);
+      ui.renderRh(book, true);
+      expect(bestAskRow.children[3].textContent).toBe("—");
+      expect(bestBidRow.children[3].textContent).toBe("—");
+    });
+
+    it("shows PREM or FREE for the hovered level in the sweep tooltip", () => {
+      const ui = initOrderBookUI("AAPL");
+      const book = createEmptyBook(1);
+
+      updateBookFromWs(
+        book,
+        {
+          asks: [{ price: 100.1, size: 1 }],
+          bids: [{ price: 100.0, size: 2 }],
+        },
+        true,
+      );
+
+      const exactAsks = buildL3Buckets(
+        [{ price: 100.1, base: 1, usd: 100.1, orderIndex: 1, account: "3" }],
+        true,
+        0,
+        overlayTierResolver,
+      );
+      const exactBids = buildL3Buckets(
+        [{ price: 100.0, base: 2, usd: 200, orderIndex: 2, account: "1" }],
+        false,
+        0,
+        overlayTierResolver,
+      );
+
+      ui.renderRh(book);
+      ui.setTierOverlay({
+        marketId: 1,
+        asOf: Date.now(),
+        exactAsks,
+        exactBids,
+      });
+      ui.renderRh(book, true);
+
+      const bidsContainer = elementsMap["rhOrderBookBids"];
+      bidsContainer.children[0].dispatchEvent("mouseover");
+      let tip = (globalThis as any).document.getElementById("obSharedTooltip");
+      expect(tip.querySelector("#obTipTier").textContent).toBe("PREM");
+      expect(tip.querySelector("#obTipTierRow").style.display).toBe("flex");
+
+      const asksContainer = elementsMap["rhOrderBookAsks"];
+      asksContainer.children[MAX_DEPTH - 1].dispatchEvent("mouseover");
+      tip = (globalThis as any).document.getElementById("obSharedTooltip");
+      expect(tip.querySelector("#obTipTier").textContent).toBe("FREE");
+
+      const coreBook = createEmptyBook(1);
+      updateBookFromWs(
+        coreBook,
+        {
+          asks: [{ price: 100.1, size: 1 }],
+          bids: [{ price: 100.0, size: 2 }],
+        },
+        true,
+      );
+      ui.renderCore(coreBook);
+      elementsMap["coreOrderBookBids"].children[0].dispatchEvent("mouseover");
+      tip = (globalThis as any).document.getElementById("obSharedTooltip");
+      expect(tip.querySelector("#obTipTierRow").style.display).toBe("none");
+
+      ui.setTierOverlay(null);
+    });
+
+    it("shows the dominant paid tier when a Standard order heads the level", () => {
+      const ui = initOrderBookUI("AAPL");
+      const book = createEmptyBook(1);
+
+      updateBookFromWs(book, { asks: [], bids: [{ price: 100.0, size: 2 }] }, true);
+
+      const exactBids = buildL3Buckets(
+        [
+          { price: 100.0, base: 0.004, usd: 0.4, orderIndex: 1, account: "3" },
+          { price: 100.0, base: 1.996, usd: 199.6, orderIndex: 2, account: "1" },
+        ],
+        false,
+        0,
+        overlayTierResolver,
+      );
+
+      ui.renderRh(book);
+      ui.setTierOverlay({
+        marketId: 1,
+        asOf: Date.now(),
+        exactAsks: [],
+        exactBids,
+      });
+      ui.renderRh(book, true);
+
+      elementsMap["rhOrderBookBids"].children[0].dispatchEvent("mouseover");
+      const tip = (globalThis as any).document.getElementById("obSharedTooltip");
+      expect(tip.querySelector("#obTipTier").textContent).toBe("PREM · STD head");
+
+      ui.setTierOverlay(null);
     });
 
     it("respects depth selector (5 rows): best ask is at row 4 right above spread and rows 5..14 are hidden", () => {

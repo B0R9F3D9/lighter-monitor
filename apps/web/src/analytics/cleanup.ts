@@ -7,6 +7,13 @@
  */
 export function cleanupLegacyStorage(): void {
   try {
+    // Tier inference moved to the backend; old client caches are no longer read.
+    localStorage.removeItem("analytics_rh_tier_cache_v1");
+  } catch {
+    // Ignore storage access errors in private/sandboxed modes
+  }
+
+  try {
     const CLEANUP_KEY = "lighter_legacy_idb_cleaned_v1";
     if (typeof window === "undefined" || typeof indexedDB === "undefined") return;
     if (localStorage.getItem(CLEANUP_KEY)) return;

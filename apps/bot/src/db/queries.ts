@@ -646,6 +646,53 @@ export async function ensureDatabaseSchema(db: D1Database): Promise<void> {
         PRIMARY KEY (telegram_id, symbol)
       )
     `),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS rh_tier_accounts (
+        account_index TEXT PRIMARY KEY,
+        tier TEXT NOT NULL DEFAULT 'unknown',
+        l1_address TEXT,
+        maker_rate REAL,
+        maker_updated_at INTEGER,
+        taker_rate REAL,
+        taker_updated_at INTEGER,
+        zero_streak INTEGER NOT NULL DEFAULT 0,
+        trades_count INTEGER NOT NULL DEFAULT 0,
+        needs_l1_lookup INTEGER NOT NULL DEFAULT 0,
+        l1_checked_at INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      )
+    `),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS rh_tier_l1 (
+        l1_address TEXT PRIMARY KEY,
+        tier TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      )
+    `),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS rh_tier_markets (
+        market_id INTEGER PRIMARY KEY,
+        symbol TEXT NOT NULL,
+        last_trade_id TEXT,
+        last_trades_at INTEGER NOT NULL DEFAULT 0,
+        last_viewed_at INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0
+      )
+    `),
+    db.prepare(`
+      CREATE INDEX IF NOT EXISTS idx_rh_tier_accounts_l1
+      ON rh_tier_accounts(l1_address)
+      WHERE l1_address IS NOT NULL
+    `),
+    db.prepare(`
+      CREATE INDEX IF NOT EXISTS idx_rh_tier_accounts_l1_queue
+      ON rh_tier_accounts(needs_l1_lookup DESC, l1_checked_at ASC)
+      WHERE l1_address IS NULL
+    `),
+    db.prepare(`
+      CREATE INDEX IF NOT EXISTS idx_rh_tier_markets_poll
+      ON rh_tier_markets(last_viewed_at DESC, last_trades_at ASC)
+    `),
     db.prepare("CREATE INDEX IF NOT EXISTS idx_open_pos_symbol ON account_open_positions(symbol)"),
     db.prepare(
       "CREATE INDEX IF NOT EXISTS idx_users_last_seen_version ON users(last_seen_version)",

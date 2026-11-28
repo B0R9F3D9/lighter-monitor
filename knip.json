@@ -18,6 +18,7 @@
     "apps/bot/load-tests/**/*.ts",
     "apps/web/src/**/*.ts",
     "apps/web/test/**/*.ts",
+    "apps/shared/**/*.ts",
     "test/**/*.ts",
     "scripts/**/*.ts"
   ],

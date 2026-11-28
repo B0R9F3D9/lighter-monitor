@@ -20,5 +20,12 @@ HEALTHCHECK_URL=""
 # Raises rate limit from 60 req/min to 24,000+ req/min
 LIGHTER_API_KEY=""
 
+# Optional: RH-specific read-only token (preferred for RH traffic when set)
+LIGHTER_API_KEY_RH=""
+
+# Optional: explicit override for the RH tier service; falls back to
+# LIGHTER_API_KEY_RH only (the generic Mainnet LIGHTER_API_KEY is not sent to RH)
+RH_API_KEY=""
+
 # Optional: Secret key for manually triggering /api/cron endpoint
 CRON_SECRET=""

@@ -14,7 +14,13 @@ export default defineConfig({
   },
   server: {
     fs: {
-      allow: [import.meta.dirname],
+      allow: [import.meta.dirname, path.resolve(import.meta.dirname, "../shared")],
+    },
+    proxy: {
+      "/api": {
+        target: "http://127.0.0.1:8787",
+        changeOrigin: true,
+      },
     },
   },
   plugins: [

@@ -14,6 +14,10 @@ export interface Env {
   LIGHTER_API_KEY?: string;
   LIGHTER_API_KEY_MAINNET?: string;
   LIGHTER_API_KEY_RH?: string;
+  /** Optional token for the public RH Lighter REST API. */
+  RH_API_KEY?: string;
+  /** Optional override for local tests / staging. */
+  RH_API_BASE?: string;
   WEBAPP_URL?: string;
   ASSETS?: Fetcher;
   CRON_SECRET?: string;

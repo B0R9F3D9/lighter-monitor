@@ -44,6 +44,59 @@ describe("Worker HTTP Routing", () => {
     expect(data.status).toBe("ok");
   });
 
+  it("accepts market_id=0 (ETH) and rejects missing or malformed ids", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input);
+      if (url.includes("/orderBookOrders")) {
+        return new Response(JSON.stringify({ code: 200, asks: [], bids: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/recentTrades")) {
+        return new Response(JSON.stringify({ code: 200, trades: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("unexpected RH request", { status: 500 });
+    }) as typeof fetch;
+
+    try {
+      const eth = await worker.fetch(
+        new Request("https://worker.dev/api/analytics/rh/l3?market_id=0&symbol=ETH"),
+        { ...mockEnv, DB: createSuccessMockDb() },
+        mockCtx,
+      );
+      expect(eth.status).toBe(200);
+      expect(((await eth.json()) as { market_id: number }).market_id).toBe(0);
+
+      const missing = await worker.fetch(
+        new Request("https://worker.dev/api/analytics/rh/l3"),
+        mockEnv,
+        mockCtx,
+      );
+      expect(missing.status).toBe(400);
+
+      const malformed = await worker.fetch(
+        new Request("https://worker.dev/api/analytics/rh/l3?market_id=1e20"),
+        mockEnv,
+        mockCtx,
+      );
+      expect(malformed.status).toBe(400);
+
+      const badSymbol = await worker.fetch(
+        new Request("https://worker.dev/api/analytics/rh/l3?market_id=26&symbol=%3Cscript%3E"),
+        mockEnv,
+        mockCtx,
+      );
+      expect(badSymbol.status).toBe(400);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("serves terminal hub router HTML on GET /", async () => {
     const req = new Request("https://worker.dev/", { method: "GET" });
     const res = await worker.fetch(req, mockEnv, mockCtx);

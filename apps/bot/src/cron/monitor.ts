@@ -51,6 +51,7 @@ import {
   checkAndNotifyAdminOutage,
   checkAndNotifyAdminRecovery,
 } from "../utils/healthcheck";
+import { runTierHarvesterTick } from "../tiers/harvester";
 
 // In-memory isolate cache for hot loop acceleration
 let cachedActiveSymbolsSet: Set<string> | undefined;
@@ -994,6 +995,31 @@ export async function runCronMonitor(env: Env, _ctx?: ExecutionContext): Promise
     } else if (totalAccountAttempts >= 3 && totalSyncedInTick === 0) {
       isDegraded = true;
       degradedReason = `Все запросы синхронизации счетов завершились ошибкой (${totalAccountAttempts} попыток)`;
+    }
+
+    // 4b. RH tier harvester: lowest priority, only if alert/sync work left a budget.
+    try {
+      const tierHarvest = await runTierHarvesterTick(env, {
+        maxSubrequests: CONFIG.MAX_SUBREQUESTS_PER_CRON,
+        usedSubrequests: subrequestsUsed,
+        startedAtMs: startTime,
+      });
+      subrequestsUsed += tierHarvest.subrequests;
+      if (!tierHarvest.skippedReason && tierHarvest.subrequests > 0) {
+        console.log(
+          JSON.stringify({
+            event: "rh_tiers_harvest",
+            subrequests: tierHarvest.subrequests,
+            markets_refreshed: tierHarvest.marketsRefreshed,
+            markets_polled: tierHarvest.marketsPolled,
+            trades_ingested: tierHarvest.tradesIngested,
+            l1_resolved: tierHarvest.l1Resolved,
+            timestamp: now,
+          }),
+        );
+      }
+    } catch (tierErr) {
+      console.warn("[rh-tiers] harvester failed:", tierErr);
     }
 
     // 5. Единая пакетная транзакция в D1 (кэш позиций + синхронизация + алерты + зомби + метрики)
