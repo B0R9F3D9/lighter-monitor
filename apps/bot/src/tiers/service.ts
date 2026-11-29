@@ -85,7 +85,6 @@ const MARKET_CACHE_LIMIT = 256;
 
 const isolateCache = new Map<number, IsolateEntry>();
 const lastGood = new Map<number, RhTierL3Response>();
-const inFlight = new Map<number, Promise<RhTierL3Response>>();
 const lastTradesWarmAt = new Map<number, number>();
 const lastMarketViewedAt = new Map<number, number>();
 
@@ -100,7 +99,6 @@ function setBounded<K, V>(map: Map<K, V>, key: K, value: V): void {
 export function resetTierServiceCaches(): void {
   isolateCache.clear();
   lastGood.clear();
-  inFlight.clear();
   lastTradesWarmAt.clear();
   lastMarketViewedAt.clear();
 }
@@ -376,28 +374,27 @@ export async function getAnnotatedL3(
   const cached = isolateCache.get(marketId);
   if (cached && now < cached.expiresAt) return cached.payload;
 
-  const existing = inFlight.get(marketId);
-  if (existing) return existing;
-
-  const promise = loadAndAnnotate(env, ctx, marketId, symbol, deps)
-    .catch((error) => {
-      const stale = lastGood.get(marketId);
-      if (stale) {
-        const payload = { ...stale, stale: true };
-        // Short negative cache: without it, every request during an RH outage
-        // repeats the upstream fetch and the D1 market lookup.
-        setBounded(isolateCache, marketId, {
-          payload,
-          expiresAt: deps.now() + L3_ISOLATE_TTL_MS,
-        });
-        return payload;
-      }
-      throw error;
-    })
-    .finally(() => {
-      inFlight.delete(marketId);
-    });
-
-  inFlight.set(marketId, promise);
-  return promise;
+  // Do NOT coalesce via a module-scope Promise map in Cloudflare Workers.
+  // With `handle_cross_request_promise_resolution`, a promise belongs to the
+  // request that created it: if that request is aborted by the client, the
+  // promise never settles, `.finally()` cleanup is dropped, and every later
+  // request in the isolate fails with 503 ("This promise was created by a
+  // request that has since ended"). Only plain data may be shared (isolate
+  // cache / last-good); strict single-flight requires a Durable Object.
+  try {
+    return await loadAndAnnotate(env, ctx, marketId, symbol, deps);
+  } catch (error) {
+    const stale = lastGood.get(marketId);
+    if (stale) {
+      const payload = { ...stale, stale: true };
+      // Short negative cache: without it, every request during an RH outage
+      // repeats the upstream fetch and the D1 market lookup.
+      setBounded(isolateCache, marketId, {
+        payload,
+        expiresAt: deps.now() + L3_ISOLATE_TTL_MS,
+      });
+      return payload;
+    }
+    throw error;
+  }
 }

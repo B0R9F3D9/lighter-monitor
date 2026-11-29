@@ -614,25 +614,57 @@ function serviceDeps(overrides: Partial<TierServiceDeps> = {}): TierServiceDeps 
 }
 
 describe("annotated L3 service", () => {
-  it("coalesces five parallel requests into one RH fetch", async () => {
+  it("serves repeat requests within TTL from isolate cache without a second RH fetch", async () => {
     let fetches = 0;
+    let now = 1_000;
     const deps = serviceDeps({
+      now: () => now,
       fetchL3: async () => {
         fetches += 1;
-        return { marketId: 26, receivedAt: 123, asks: [], bids: [] };
+        return { marketId: 26, receivedAt: now, asks: [], bids: [] };
       },
     });
 
     const env = { DB: {} as any };
     const ctx = { waitUntil: (_p: Promise<unknown>) => {} } as any;
 
-    const results = await Promise.all(
-      Array.from({ length: 5 }, () => getAnnotatedL3(env, ctx, 26, "SPY", deps)),
-    );
+    const first = await getAnnotatedL3(env, ctx, 26, "SPY", deps);
+    now += 1_000;
+    const second = await getAnnotatedL3(env, ctx, 26, "SPY", deps);
 
     expect(fetches).toBe(1);
-    expect(results).toHaveLength(5);
-    expect(results[0]!.stale).toBe(false);
+    expect(second).toEqual(first);
+    expect(first.stale).toBe(false);
+  });
+
+  it("does not poison subsequent requests when an earlier request never settles", async () => {
+    let fetches = 0;
+    let notifyStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      notifyStarted = resolve;
+    });
+    const deps = serviceDeps({
+      fetchL3: async () => {
+        fetches += 1;
+        if (fetches === 1) {
+          // Simulates an aborted Worker request whose I/O promise never settles.
+          notifyStarted();
+          return new Promise<never>(() => {});
+        }
+        return { marketId: 40, receivedAt: 123, asks: [], bids: [] };
+      },
+    });
+
+    const env = { DB: {} as any };
+    const ctx = { waitUntil: (_p: Promise<unknown>) => {} } as any;
+
+    void getAnnotatedL3(env, ctx, 40, "XAU", deps);
+    await started;
+    const result = await getAnnotatedL3(env, ctx, 40, "XAU", deps);
+
+    expect(fetches).toBe(2);
+    expect(result.market_id).toBe(40);
+    expect(result.stale).toBe(false);
   });
 
   it("classifies protocol accounts as system without a D1 row", async () => {

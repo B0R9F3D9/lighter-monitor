@@ -133,6 +133,11 @@ export default {
           },
         });
       } catch (err: any) {
+        console.error("[api/analytics/rh/l3] failed", {
+          marketId,
+          symbol,
+          error: err instanceof Error ? err.stack || err.message : String(err),
+        });
         return new Response(
           JSON.stringify({ error: err?.message || "RH tier service unavailable" }),
           {
@@ -140,6 +145,7 @@ export default {
             headers: {
               "Content-Type": "application/json; charset=utf-8",
               "Cache-Control": "no-store",
+              "Retry-After": "3",
             },
           },
         );
