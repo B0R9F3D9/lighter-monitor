@@ -1,5 +1,6 @@
 import { InlineKeyboard } from "grammy";
 import {
+  AccountBalanceSummary,
   PositionRiskAnalysis,
   LighterNetwork,
   PriceStepAlertParams,
@@ -17,6 +18,101 @@ import {
   formatCompactSize,
 } from "../lighter/math";
 
+function formatUtcClock(ts: number): string {
+  return new Date(ts * 1000).toLocaleTimeString("ru-RU", {
+    timeZone: "UTC",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+/** Formats USD without producing "$-0.00" or a negative zero. */
+export function formatUsd(value: number): string {
+  const normalized = Math.abs(value) < 0.005 ? 0 : value;
+  const sign = normalized < 0 ? "-" : "";
+  return `${sign}$${Math.abs(normalized).toFixed(2)}`;
+}
+
+/**
+ * Builds the footer for the /positions summary. A mixed fresh/cache result is
+ * explicitly called out instead of pretending the whole report is fresh.
+ */
+export function formatPositionsFooter(params: {
+  freshCount: number;
+  cachedCount: number;
+  failedCount?: number;
+  oldestCachedAt?: number;
+  nowSec: number;
+  isRateLimited?: boolean;
+}): string {
+  const {
+    freshCount,
+    cachedCount,
+    failedCount = 0,
+    oldestCachedAt = 0,
+    nowSec,
+    isRateLimited,
+  } = params;
+
+  let footer = "";
+  if (freshCount > 0 && cachedCount === 0 && failedCount === 0) {
+    footer = `\n\n🕒 <i>Обновлено: ${formatUtcClock(nowSec)} UTC</i>`;
+  } else if (freshCount > 0) {
+    const parts: string[] = [];
+    if (cachedCount > 0) {
+      const cacheTime =
+        oldestCachedAt > 0 ? ` (самый старый ${formatUtcClock(oldestCachedAt)} UTC)` : "";
+      parts.push(`${cachedCount} из кэша${cacheTime}`);
+    }
+    if (failedCount > 0) parts.push(`${failedCount} недоступно`);
+    footer = `\n\n🕒 <i>Частично обновлено: ${parts.join(", ")}</i>`;
+  } else if (cachedCount > 0) {
+    footer =
+      oldestCachedAt > 0
+        ? `\n\n🕒 <i>Кэш от: ${formatUtcClock(oldestCachedAt)} UTC</i>`
+        : `\n\n🕒 <i>Кэш (время неизвестно)</i>`;
+    if (failedCount > 0) footer += `\n⚠️ <i>${failedCount} акк. недоступно</i>`;
+  } else {
+    footer = `\n\n⚠️ <i>Нет доступных данных по аккаунтам</i>`;
+  }
+
+  if (isRateLimited) {
+    footer += `\n⚠️ <i>Биржа временно перегружена запросами. Показаны последние сохраненные данные.</i>`;
+  }
+  return footer;
+}
+
+/**
+ * Formats the aggregate "ИТОГО" block. Returns an empty string when no
+ * account produced any data, so an outage never renders Equity: $0.00.
+ */
+export function formatPositionsSummary(params: {
+  accountCount: number;
+  positionCount: number;
+  equity: number;
+  margin: number;
+  freeCollateral: number;
+  allocatedMargin: number;
+  unrealizedPnl: number;
+}): string {
+  if (params.accountCount <= 0) return "";
+
+  const pnlSign = params.unrealizedPnl >= 0 ? "📈 +" : "📉 -";
+  const pnl = `${pnlSign}$${Math.abs(params.unrealizedPnl).toFixed(2)}`;
+  const showMarginSplit = params.positionCount > 0 || params.allocatedMargin > 0.005;
+  const balanceLine = showMarginSplit
+    ? `• Баланс: <b>${formatUsd(params.margin)}</b> (свободно ${formatUsd(params.freeCollateral)} / в марже ${formatUsd(params.allocatedMargin)})`
+    : `• Баланс: <b>${formatUsd(params.margin)}</b>`;
+
+  return (
+    `📊 <b>ИТОГО:</b>\n` +
+    `• Equity: <b>${formatUsd(params.equity)}</b>\n` +
+    `• UnPnL: <b>${pnl}</b>\n` +
+    balanceLine
+  );
+}
+
 export function formatPositionsReport(
   network: LighterNetwork,
   accountIndex: number,
@@ -24,11 +120,22 @@ export function formatPositionsReport(
   collateral: number,
   positions: PositionRiskAnalysis[],
   _userThreshold: number = 1.5,
+  balance?: AccountBalanceSummary,
 ): string {
   const badge = CONFIG.NETWORKS[network]?.badge || `[${network.toUpperCase()}]`;
   const title = alias ? `<b>#${accountIndex} (${alias})</b>` : `<b>#${accountIndex}</b>`;
 
-  let text = `💼 ${title} <code>${badge}</code> • <b>$${collateral.toFixed(2)}</b>\n\n`;
+  let text: string;
+  if (balance) {
+    text = `💼 ${title} <code>${badge}</code> • <b>Equity: ${formatUsd(balance.equity)}</b>\n`;
+    const showMarginSplit = positions.length > 0 || balance.allocatedMargin > 0.005;
+    text += showMarginSplit
+      ? `• Баланс: ${formatUsd(balance.margin)} (свободно ${formatUsd(balance.freeCollateral)} / в марже ${formatUsd(balance.allocatedMargin)})\n\n`
+      : `• Баланс: ${formatUsd(balance.margin)}\n\n`;
+  } else {
+    // Backward-compatible path for callers/tests that only know collateral.
+    text = `💼 ${title} <code>${badge}</code> • <b>${formatUsd(collateral)}</b>\n\n`;
+  }
 
   if (positions.length === 0) {
     text += `<i>Нет открытых позиций</i>\n`;

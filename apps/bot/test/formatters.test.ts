@@ -1,5 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import { formatPositionsReport } from "../src/bot/formatters";
+import {
+  formatPositionsFooter,
+  formatPositionsReport,
+  formatPositionsSummary,
+  formatUsd,
+} from "../src/bot/formatters";
 import { PositionRiskAnalysis } from "../src/types";
 
 describe("formatPositionsReport", () => {
@@ -36,5 +41,136 @@ describe("formatPositionsReport", () => {
     expect(text).not.toContain("[КРИТИЧНО]");
     expect(text).not.toContain("[ОПАСНО]");
     expect(text).toContain("📉 -$47.16");
+  });
+
+  it("omits the zero margin split for an account with no positions", () => {
+    const text = formatPositionsReport("rh", 31886, null, 100.5, [], 1.5, {
+      equity: 100.5,
+      margin: 100.5,
+      freeCollateral: 100.5,
+      allocatedMargin: 0,
+      unrealizedPnl: 0,
+    });
+
+    expect(text).toContain("Equity: $100.50");
+    expect(text).toContain("Баланс: $100.50");
+    expect(text).not.toContain("в марже");
+  });
+
+  it("shows equity and split free/allocated margin when balance is provided", () => {
+    const pos: PositionRiskAnalysis = {
+      marketId: 1,
+      symbol: "BTC",
+      isLong: true,
+      size: 0.153,
+      posValue: 7319.2293,
+      entryPrice: 47743.1,
+      markPrice: 47842.0,
+      liqPrice: 39962.87,
+      unrealizedPnl: 14.53508,
+      distancePercent: 16.5,
+      tier: "SAFE",
+    };
+
+    const text = formatPositionsReport("rh", 31886, null, 2.228, [pos], 1.5, {
+      equity: 1280.510021,
+      margin: 1265.974942,
+      freeCollateral: 2.228058,
+      allocatedMargin: 1263.746884,
+      unrealizedPnl: 14.53508,
+    });
+
+    expect(text).toContain("Equity: $1280.51");
+    expect(text).toContain("Баланс: $1265.97");
+    expect(text).toContain("свободно $2.23");
+    expect(text).toContain("в марже $1263.75");
+  });
+});
+
+describe("formatPositionsFooter", () => {
+  it("does not claim everything is updated when one account came from cache", () => {
+    const footer = formatPositionsFooter({
+      freshCount: 1,
+      cachedCount: 1,
+      oldestCachedAt: 1797168000, // 2026-12-13 14:40:00 UTC
+      nowSec: 1797168840,
+    });
+
+    expect(footer).toContain("Частично обновлено: 1 из кэша");
+    expect(footer).toContain("самый старый");
+    expect(footer).toContain("UTC");
+    expect(footer).not.toContain("Обновлено:");
+  });
+
+  it("does not claim everything is updated when a tracked account is unavailable", () => {
+    const footer = formatPositionsFooter({
+      freshCount: 1,
+      cachedCount: 0,
+      failedCount: 1,
+      nowSec: 1797168840,
+    });
+    expect(footer).toContain("Частично обновлено: 1 недоступно");
+    expect(footer).not.toContain("Обновлено:");
+  });
+
+  it("does not invent a cache timestamp when nothing is available", () => {
+    const footer = formatPositionsFooter({
+      freshCount: 0,
+      cachedCount: 0,
+      failedCount: 2,
+      nowSec: 1797168840,
+    });
+    expect(footer).toContain("Нет доступных данных");
+    expect(footer).not.toContain("Кэш от:");
+  });
+
+  it("uses the updated footer only when all cards are fresh", () => {
+    const footer = formatPositionsFooter({
+      freshCount: 2,
+      cachedCount: 0,
+      nowSec: 1797168840,
+    });
+    expect(footer).toContain("Обновлено:");
+    expect(footer).not.toContain("Частично обновлено");
+  });
+});
+
+describe("formatUsd", () => {
+  it("puts the minus before the dollar sign and normalizes negative zero", () => {
+    expect(formatUsd(-0.01)).toBe("-$0.01");
+    expect(formatUsd(-0.0001)).toBe("$0.00");
+    expect(formatUsd(0)).toBe("$0.00");
+    expect(formatUsd(100.5)).toBe("$100.50");
+  });
+});
+
+describe("formatPositionsSummary", () => {
+  it("is hidden when no account produced data", () => {
+    expect(
+      formatPositionsSummary({
+        accountCount: 0,
+        positionCount: 0,
+        equity: 0,
+        margin: 0,
+        freeCollateral: 0,
+        allocatedMargin: 0,
+        unrealizedPnl: 0,
+      }),
+    ).toBe("");
+  });
+
+  it("omits the zero margin split when there are no positions", () => {
+    const text = formatPositionsSummary({
+      accountCount: 2,
+      positionCount: 0,
+      equity: 100.5,
+      margin: 100.5,
+      freeCollateral: 100.5,
+      allocatedMargin: 0,
+      unrealizedPnl: 0,
+    });
+    expect(text).toContain("Equity: <b>$100.50</b>");
+    expect(text).toContain("Баланс: <b>$100.50</b>");
+    expect(text).not.toContain("в марже");
   });
 });

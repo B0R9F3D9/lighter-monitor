@@ -18,6 +18,7 @@ import {
   LighterSyncService,
   maskToken,
   parseLighterToken,
+  slimTrade,
 } from "../src/checker/sync";
 import type {
   AccountMetaRecord,
@@ -25,6 +26,18 @@ import type {
   PositionFundingRecord,
   WithdrawalRecord,
 } from "../src/checker/types";
+
+describe("slimTrade fee normalization", () => {
+  it("treats empty/non-numeric fee fields as unknown, not zero", () => {
+    const empty = slimTrade({ taker_fee: "", maker_fee: "abc" });
+    expect(empty.taker_fee).toBeNull();
+    expect(empty.maker_fee).toBeNull();
+
+    const numeric = slimTrade({ taker_fee: "120", maker_fee: 0 });
+    expect(numeric.taker_fee).toBe(120);
+    expect(numeric.maker_fee).toBe(0);
+  });
+});
 
 // ============================================================================
 // Lightweight In-Memory IndexedDB Mock for Bun Test Runner
@@ -768,10 +781,72 @@ describe("Delta Sync Cutoff & Gap Safety Verification", () => {
 
       // Verify that 1 item was ingested
       expect(result.newFunding.length).toBe(1);
+      expect(result.isHistoryPartial).toBe(true);
 
       // Verify cursor was NOT advanced because funding did not complete cleanly
       const updatedMeta = await getAccountMeta("rh:31704");
       expect(updatedMeta?.syncState?.latestFundingTs).toBe(1699990000000);
+      expect(updatedMeta?.syncState?.isHistoryPartial).toBe(true);
+      expect(updatedMeta?.syncState?.isDeltaPartial).toBe(true);
+      // A transient delta failure must not force a full resync.
+      expect(updatedMeta?.syncState?.hasFullHistory).toBe(true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("preserves a previous partial-history flag during a clean delta sync", async () => {
+    const meta: AccountMetaRecord = {
+      accountKey: "rh:31704",
+      network: "rh",
+      accountIndex: 31704,
+      authToken: "ro:31704:readonly:1800000000:0xsig",
+      lastSyncedAt: 1700000000000,
+      syncState: {
+        latestTradeId: 100,
+        latestTradeTs: 1700000000000,
+        latestFundingTs: 1699990000000,
+        hasFullHistory: true,
+        isFullHistoryPartial: true,
+        isHistoryPartial: true,
+      },
+    };
+    await saveAccountMeta(meta);
+
+    const originalFetch = globalThis.fetch;
+    (globalThis as any).fetch = async (url: string) => {
+      if (url.includes("/trades")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ code: 200, trades: [] }),
+        };
+      }
+      if (url.includes("/account")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ code: 200, accounts: [{ account_index: 31704, positions: [] }] }),
+        };
+      }
+      // funding, withdrawals and anything else: empty page
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ code: 200, data: [] }),
+      };
+    };
+
+    try {
+      const service = new LighterSyncService();
+      const result = await service.syncAccount(meta);
+      expect(result.isHistoryPartial).toBe(true);
+
+      const updatedMeta = await getAccountMeta("rh:31704");
+      expect(updatedMeta?.syncState?.isHistoryPartial).toBe(true);
+      expect(updatedMeta?.syncState?.isFullHistoryPartial).toBe(true);
+      expect(updatedMeta?.syncState?.isDeltaPartial).toBe(false);
+      expect(updatedMeta?.syncState?.hasFullHistory).toBe(true);
     } finally {
       globalThis.fetch = originalFetch;
     }

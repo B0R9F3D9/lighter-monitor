@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import {
   formatMoney,
   formatPrice,
+  formatFee,
   formatBps,
   formatBaseQty,
   formatDeltaMid,
@@ -62,6 +63,14 @@ describe("Spread Terminal: Formatters", () => {
     expect(formatBps(5.25, true)).toBe("+5.25 bps");
     expect(formatBps(-3.1, true)).toBe("-3.10 bps");
     expect(formatBps(0)).toBe("0.00 bps");
+  });
+
+  it("formats negative maker rebates with the sign before the dollar sign", () => {
+    expect(formatFee(-0.5)).toBe("-$0.50");
+    expect(formatFee(-0.004)).toBe("-$0.0040");
+    expect(formatFee(0)).toBe("$0.00");
+    expect(formatFee(0.25)).toBe("$0.25");
+    expect(formatFee(null)).toBe("$0.00");
   });
 
   it("formats base qty cleanly", () => {

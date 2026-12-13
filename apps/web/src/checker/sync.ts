@@ -26,6 +26,8 @@ export const API_HOSTS: Record<CheckerNetwork, string> = {
 const ROW_CAP = 150000;
 const PAGE_LIMIT = 100;
 const ASSET_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+/** Bump when the local DB format/fee/funding semantics change. */
+export const SYNC_SCHEMA_VERSION = 2;
 
 export class AuthExpiredError extends Error {
   public readonly network: CheckerNetwork;
@@ -152,6 +154,17 @@ export function maskToken(token: string): string {
 }
 
 /**
+ * Parses an optional API fee field. Empty strings / non-numeric values are
+ * treated as "unknown", not as a real zero fee.
+ */
+function parseFeeField(value: unknown): number | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string" && value.trim() === "") return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
  * Trims incoming trade object to required monomorphic shape for checker analytics.
  */
 export function slimTrade(t: any): LighterTrade {
@@ -175,8 +188,8 @@ export function slimTrade(t: any): LighterTrade {
     is_maker_ask: Boolean(t.is_maker_ask),
     block_height: Number(t.block_height) || 0,
     timestamp: normalizeTimestampMs(rawTs),
-    taker_fee: t.taker_fee != null ? Number(t.taker_fee) : 0,
-    maker_fee: t.maker_fee != null ? Number(t.maker_fee) : 0,
+    taker_fee: parseFeeField(t.taker_fee),
+    maker_fee: parseFeeField(t.maker_fee),
     ask_id: askId,
     ask_id_str: t.ask_id_str || (askId !== 0 ? String(askId) : ""),
     bid_id: bidId,
@@ -434,41 +447,55 @@ export class LighterSyncService {
       await upsertWithdrawals(accountKey, newWithdrawals);
     }
 
-    // 2. ATOMIC Cursor Advancement: only advance cursors if cutoff loop was reached cleanly
-    if (tradesResult.reachedCutoff || newTrades.length === 0) {
-      const updatedSyncState: AccountSyncState = {
-        ...syncState,
-        hasFullHistory: true,
-      };
+    // 2. Cursor advancement is per-endpoint. A partial delta must not force a
+    // full resync (that caused an endless Full Sync for >ROW_CAP accounts),
+    // and a clean delta clears only the transient delta flag. The persistent
+    // full-history flag is owned exclusively by executeFullSync.
+    const isDeltaPartial =
+      tradesResult.isPartial || fundingResult.isPartial || withdrawalsResult.isPartial;
+    const isFullHistoryPartial = Boolean(syncState.isFullHistoryPartial);
+    const isHistoryPartial = isFullHistoryPartial || isDeltaPartial;
+    const updatedSyncState: AccountSyncState = {
+      ...syncState,
+      hasFullHistory: Boolean(syncState.hasFullHistory),
+      isFullHistoryPartial,
+      isDeltaPartial,
+      isHistoryPartial,
+    };
 
+    if (!tradesResult.isPartial && (tradesResult.reachedCutoff || newTrades.length === 0)) {
       if (tradesResult.topmostTradeId != null) {
         updatedSyncState.latestTradeId = tradesResult.topmostTradeId;
       }
       if (tradesResult.topmostTradeTs != null) {
         updatedSyncState.latestTradeTs = tradesResult.topmostTradeTs;
       }
-      if (fundingResult.completedCleanly && fundingResult.topmostFundingTs != null) {
-        updatedSyncState.latestFundingTs = fundingResult.topmostFundingTs;
-      }
-      if (withdrawalsResult.completedCleanly) {
-        if (withdrawalsResult.topmostWithdrawId != null) {
-          updatedSyncState.latestWithdrawId = withdrawalsResult.topmostWithdrawId;
-        }
-        if (withdrawalsResult.topmostWithdrawTs != null) {
-          updatedSyncState.latestWithdrawTs = withdrawalsResult.topmostWithdrawTs;
-        }
-      }
-
-      const updatedMeta: AccountMetaRecord = {
-        ...meta,
-        positions: accountResult?.positions || meta.positions,
-        fundingSummary: accountResult?.fundingSummary || meta.fundingSummary,
-        lastSyncedAt: Date.now(),
-        syncState: updatedSyncState,
-      };
-
-      await saveAccountMeta(updatedMeta);
     }
+    if (
+      fundingResult.completedCleanly &&
+      !fundingResult.isPartial &&
+      fundingResult.topmostFundingTs != null
+    ) {
+      updatedSyncState.latestFundingTs = fundingResult.topmostFundingTs;
+    }
+    if (withdrawalsResult.completedCleanly && !withdrawalsResult.isPartial) {
+      if (withdrawalsResult.topmostWithdrawId != null) {
+        updatedSyncState.latestWithdrawId = withdrawalsResult.topmostWithdrawId;
+      }
+      if (withdrawalsResult.topmostWithdrawTs != null) {
+        updatedSyncState.latestWithdrawTs = withdrawalsResult.topmostWithdrawTs;
+      }
+    }
+
+    const updatedMeta: AccountMetaRecord = {
+      ...meta,
+      positions: accountResult?.positions || meta.positions,
+      fundingSummary: accountResult?.fundingSummary || meta.fundingSummary,
+      lastSyncedAt: Date.now(),
+      syncState: updatedSyncState,
+    };
+
+    await saveAccountMeta(updatedMeta);
 
     const durationMs = Date.now() - startTime;
     options.onProgress?.({
@@ -492,6 +519,7 @@ export class LighterSyncService {
       newFunding,
       newWithdrawals,
       isFullSync: false,
+      isHistoryPartial,
       durationMs,
     };
   }
@@ -509,6 +537,7 @@ export class LighterSyncService {
   ): Promise<{
     trades: LighterTrade[];
     reachedCutoff: boolean;
+    isPartial: boolean;
     topmostTradeId?: number;
     topmostTradeTs?: number;
   }> {
@@ -518,6 +547,7 @@ export class LighterSyncService {
     const seenIds = new Set<number>();
     let cursor = "";
     let reachedCutoff = false;
+    let isPartial = false;
     let topmostTradeId: number | undefined = undefined;
     let topmostTradeTs: number | undefined = undefined;
     let page = 0;
@@ -577,8 +607,10 @@ export class LighterSyncService {
             : `Checking trades: page ${page}...`,
       });
 
-      if (reachedCutoff || newTrades.length >= ROW_CAP) {
-        reachedCutoff = true;
+      if (reachedCutoff) break;
+
+      if (newTrades.length >= ROW_CAP) {
+        isPartial = true;
         break;
       }
 
@@ -593,6 +625,7 @@ export class LighterSyncService {
     return {
       trades: newTrades,
       reachedCutoff,
+      isPartial,
       topmostTradeId,
       topmostTradeTs,
     };
@@ -611,6 +644,7 @@ export class LighterSyncService {
     funding: PositionFundingRecord[];
     topmostFundingTs?: number;
     completedCleanly: boolean;
+    isPartial: boolean;
   }> {
     const network = meta.network;
     const accountIndex = meta.accountIndex;
@@ -618,10 +652,17 @@ export class LighterSyncService {
     let cursor = "";
     let reachedCutoff = false;
     let completedCleanly = true;
+    let isPartial = false;
     let topmostFundingTs: number | undefined = undefined;
     let page = 0;
 
-    while (!reachedCutoff && page < 20) {
+    const MAX_FUNDING_PAGES = 200;
+
+    while (!reachedCutoff) {
+      if (page >= MAX_FUNDING_PAGES) {
+        isPartial = true;
+        break;
+      }
       page++;
       const url =
         `${apiBase}/positionFunding?account_index=${accountIndex}&limit=${PAGE_LIMIT}` +
@@ -679,14 +720,18 @@ export class LighterSyncService {
       } catch (err) {
         if (err instanceof AuthExpiredError) throw err;
         completedCleanly = false;
+        isPartial = true;
         break;
       }
     }
+
+    if (isPartial) completedCleanly = false;
 
     return {
       funding: newFunding,
       topmostFundingTs,
       completedCleanly,
+      isPartial,
     };
   }
 
@@ -705,6 +750,7 @@ export class LighterSyncService {
     topmostWithdrawId?: string;
     topmostWithdrawTs?: number;
     completedCleanly: boolean;
+    isPartial: boolean;
   }> {
     const network = meta.network;
     const accountIndex = meta.accountIndex;
@@ -713,11 +759,16 @@ export class LighterSyncService {
     let cursor = "";
     let reachedCutoff = false;
     let completedCleanly = true;
+    let isPartial = false;
     let topmostWithdrawId: string | undefined = undefined;
     let topmostWithdrawTs: number | undefined = undefined;
     let page = 0;
 
-    while (!reachedCutoff && page < 15) {
+    while (!reachedCutoff) {
+      if (page >= 15) {
+        isPartial = true;
+        break;
+      }
       page++;
       const url =
         `${apiBase}/withdraw/history?account_index=${accountIndex}&limit=${PAGE_LIMIT}` +
@@ -805,15 +856,19 @@ export class LighterSyncService {
       } catch (err) {
         if (err instanceof AuthExpiredError) throw err;
         completedCleanly = false;
+        isPartial = true;
         break;
       }
     }
+
+    if (isPartial) completedCleanly = false;
 
     return {
       withdrawals: newWithdrawals,
       topmostWithdrawId,
       topmostWithdrawTs,
       completedCleanly,
+      isPartial,
     };
   }
 
@@ -845,7 +900,8 @@ export class LighterSyncService {
         const byMarketUsd: Record<string, number> = {};
 
         for (const p of positions) {
-          const sym = String(p.symbol || p.market_symbol || p.market_id || "").toUpperCase();
+          const rawSym = p.symbol || p.market_symbol;
+          const sym = String(rawSym || (p.market_id ?? "")).toUpperCase();
           const paid = Number(p.total_funding_paid_out) || 0;
           totalFundingUsd += paid;
           if (sym) {
@@ -884,6 +940,7 @@ export class LighterSyncService {
     let cursor = "";
     let page = 0;
     let totalTradesCount = 0;
+    let tradesComplete = true;
     const allTrades: LighterTrade[] = [];
     const seenIds = new Set<number>();
     let topmostTradeId: number | undefined = undefined;
@@ -946,10 +1003,15 @@ export class LighterSyncService {
       cursor = nextCur;
     }
 
+    if (totalTradesCount >= ROW_CAP) {
+      tradesComplete = false;
+    }
+
     // 2. Fetch full hourly funding history
     const allFunding: PositionFundingRecord[] = [];
     let fundCursor = "";
     let fundPage = 0;
+    let fundingComplete = true;
     let topmostFundingTs: number | undefined = undefined;
 
     options.onProgress?.({
@@ -962,7 +1024,12 @@ export class LighterSyncService {
       message: "Full Sync: fetching funding history...",
     });
 
-    while (fundPage < 50) {
+    const MAX_FULL_FUNDING_PAGES = 1000;
+    while (true) {
+      if (fundPage >= MAX_FULL_FUNDING_PAGES) {
+        fundingComplete = false;
+        break;
+      }
       fundPage++;
       const url =
         `${apiBase}/positionFunding?account_index=${accountIndex}&limit=${PAGE_LIMIT}` +
@@ -1012,6 +1079,7 @@ export class LighterSyncService {
         fundCursor = nextCur;
       } catch (err) {
         if (err instanceof AuthExpiredError) throw err;
+        fundingComplete = false;
         break;
       }
     }
@@ -1021,6 +1089,7 @@ export class LighterSyncService {
     const assets = await getAssetMap(network);
     let withdrawCursor = "";
     let withdrawPage = 0;
+    let withdrawalsComplete = true;
     let topmostWithdrawId: string | undefined = undefined;
     let topmostWithdrawTs: number | undefined = undefined;
 
@@ -1034,7 +1103,11 @@ export class LighterSyncService {
       message: "Full Sync: fetching withdrawals...",
     });
 
-    while (withdrawPage < 30) {
+    while (true) {
+      if (withdrawPage >= 300) {
+        withdrawalsComplete = false;
+        break;
+      }
       withdrawPage++;
       const url =
         `${apiBase}/withdraw/history?account_index=${accountIndex}&limit=${PAGE_LIMIT}` +
@@ -1109,6 +1182,7 @@ export class LighterSyncService {
         withdrawCursor = nextCur;
       } catch (err) {
         if (err instanceof AuthExpiredError) throw err;
+        withdrawalsComplete = false;
         break;
       }
     }
@@ -1132,13 +1206,22 @@ export class LighterSyncService {
     });
 
     // 5. ATOMIC Meta Cursor Save
+    const isFullHistoryPartial = !tradesComplete || !fundingComplete || !withdrawalsComplete;
+    const isHistoryPartial = isFullHistoryPartial;
     const updatedSyncState: AccountSyncState = {
       latestTradeId: topmostTradeId,
       latestTradeTs: topmostTradeTs,
       latestFundingTs: topmostFundingTs,
       latestWithdrawId: topmostWithdrawId,
       latestWithdrawTs: topmostWithdrawTs,
+      // A completed full pass makes delta sync usable even if a safety cap
+      // left older rows missing. The persistent partial flag warns the user;
+      // otherwise >ROW_CAP accounts loop in Full Sync forever.
       hasFullHistory: true,
+      isFullHistoryPartial,
+      isDeltaPartial: false,
+      isHistoryPartial,
+      syncSchemaVersion: SYNC_SCHEMA_VERSION,
     };
 
     const updatedMeta: AccountMetaRecord = {
@@ -1160,7 +1243,9 @@ export class LighterSyncService {
       page,
       count: totalTradesCount,
       progressPercent: 100,
-      message: `Full sync complete: ${totalTradesCount.toLocaleString()} trades (${(durationMs / 1000).toFixed(1)}s)`,
+      message: isHistoryPartial
+        ? `Full sync stopped at a safety cap: ${totalTradesCount.toLocaleString()} trades (history partial)`
+        : `Full sync complete: ${totalTradesCount.toLocaleString()} trades (${(durationMs / 1000).toFixed(1)}s)`,
     });
 
     return {
@@ -1171,6 +1256,7 @@ export class LighterSyncService {
       newFunding: allFunding,
       newWithdrawals: allWithdrawals,
       isFullSync: true,
+      isHistoryPartial,
       totalTradesInDb: totalTradesCount,
       durationMs,
     };

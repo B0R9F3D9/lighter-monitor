@@ -1,5 +1,6 @@
 import { CONFIG } from "../config";
 import {
+  AccountBalanceSummary,
   AlertTier,
   LighterNetwork,
   LighterPosition,
@@ -7,6 +8,75 @@ import {
   SpreadUnit,
   SPREAD_UNITS,
 } from "../types";
+
+/**
+ * Builds a consistent balance view from Lighter's account payload.
+ *
+ * `collateral` is only free collateral. For isolated positions the exchange
+ * moves funds into `position.allocated_margin`, so the displayed balance must
+ * be `equity - unrealizedPnl` (or `collateral + allocatedMargin`).
+ */
+export function computeAccountBalance(params: {
+  collateral: number;
+  totalAssetValue?: number | null;
+  allocatedMargin?: number;
+  unrealizedPnl?: number;
+}): AccountBalanceSummary {
+  const freeCollateral = Number.isFinite(params.collateral) ? params.collateral : 0;
+  const explicitAllocated =
+    Number.isFinite(params.allocatedMargin) && params.allocatedMargin !== undefined
+      ? Math.max(0, params.allocatedMargin)
+      : null;
+  const allocatedForFallback = explicitAllocated ?? 0;
+  const unrealizedPnl = Number.isFinite(params.unrealizedPnl) ? params.unrealizedPnl! : 0;
+  const rawTav = params.totalAssetValue;
+  // D1 placeholders / older rows can contain TAV=0 while collateral is alive.
+  // Treat that as missing, not as a real zero equity.
+  const tavLooksValid =
+    rawTav !== undefined &&
+    rawTav !== null &&
+    Number.isFinite(rawTav) &&
+    !(rawTav === 0 && (freeCollateral !== 0 || allocatedForFallback !== 0 || unrealizedPnl !== 0));
+  const fallbackEquity = freeCollateral + allocatedForFallback + unrealizedPnl;
+  const equity = tavLooksValid ? rawTav : fallbackEquity;
+  const margin = equity - unrealizedPnl;
+  // When the fresh payload gave explicit allocated margins, do not relabel
+  // spot assets (part of margin - free collateral) as "in margin".
+  const allocatedMargin = explicitAllocated ?? Math.max(0, margin - freeCollateral);
+
+  return {
+    equity,
+    margin,
+    freeCollateral,
+    allocatedMargin,
+    unrealizedPnl,
+  };
+}
+
+/** Parses an API numeric field without turning a valid 0 into null. */
+export function parseFiniteNumber(value: unknown): number | null {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (value === null || value === undefined || value === "") return null;
+  const parsed = parseFloat(String(value));
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Cached cards show the freshest available UnPnL, while TAV/margin come from
+ * the cached snapshot. Keep the displayed identity Equity = Balance + UnPnL.
+ */
+export function reconcileCachedBalance(
+  balance: AccountBalanceSummary,
+  liveUnrealizedPnl: number,
+): AccountBalanceSummary {
+  const unrealizedPnl = Number.isFinite(liveUnrealizedPnl) ? liveUnrealizedPnl : 0;
+  const equity = balance.margin + unrealizedPnl;
+  return {
+    ...balance,
+    equity,
+    unrealizedPnl,
+  };
+}
 
 export function analyzePositionRisk(pos: LighterPosition): PositionRiskAnalysis | null {
   const size = Math.abs(parseFloat(pos.position || "0"));

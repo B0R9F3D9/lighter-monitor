@@ -53,6 +53,26 @@ export interface LighterAccount {
   positions: LighterPosition[];
 }
 
+/**
+ * Unified account balance view.
+ *
+ * Lighter splits funds between free `collateral` and isolated
+ * `position.allocated_margin`. `total_asset_value` is the exchange's
+ * equity (collateral + allocated margin + unrealized PnL), so the bot
+ * must not display bare `collateral` as if it were the whole balance.
+ */
+export interface AccountBalanceSummary {
+  /** Exchange equity: collateral + allocated margin + UnPnL. */
+  equity: number;
+  /** Collateral + allocated margin (equity excluding UnPnL). */
+  margin: number;
+  /** Free (non-isolated) collateral. */
+  freeCollateral: number;
+  /** Sum of isolated position allocated margins. */
+  allocatedMargin: number;
+  unrealizedPnl: number;
+}
+
 export type AlertTier = "CRITICAL_2" | "DANGER_5" | "WARN_10" | "LIQUIDATED" | "SAFE";
 
 export interface PositionRiskAnalysis {

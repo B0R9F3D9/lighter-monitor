@@ -38,6 +38,9 @@ import {
   computeRangeSelection,
   exportHedgeReportToCsv,
   getParticipatingWeeksStats,
+  hasOpenVolumeImbalance,
+  hasOpenVolumeImbalanceFromRows,
+  reconcileHedgeRows,
   matchHedgeTrades,
   sortMarketSummaryStats,
   sortWeeklyPointsStats,
@@ -468,6 +471,8 @@ describe("Hedge Matching Engine", () => {
     // Lighter API fee rates: scaled by 1,000,000 (1e6)
     // 120 = 1.2 bps (0.012%) -> on $1,000 volume: $0.12 fee
     expect(parseFeeUsd(120, 1000)).toBeCloseTo(0.12, 6);
+    // Negative maker fee is a rebate and must keep its sign.
+    expect(parseFeeUsd(-120, 1000)).toBeCloseTo(-0.12, 6);
     // 500 = 5 bps (0.05%) -> on $1,000 volume: $0.50 fee
     expect(parseFeeUsd(500, 1000)).toBeCloseTo(0.5, 6);
     // 28 = 0.28 bps (0.0028%) -> on $10,000 volume: $0.28 fee
@@ -478,6 +483,35 @@ describe("Hedge Matching Engine", () => {
     // If usdValue is 0 or omitted, rate returns 0
     expect(parseFeeUsd(120, 0)).toBe(0);
     expect(parseFeeUsd(120)).toBe(0);
+  });
+
+  it("distinguishes an omitted fee field from a real zero maker fee", () => {
+    const base = {
+      trade_id: 1,
+      market_id: 1,
+      price: "100",
+      size: "1",
+      usd_amount: "100",
+      ask_account_id: 6468,
+      bid_account_id: 31704,
+      is_maker_ask: false,
+      timestamp: 1727863200000,
+      tx_hash: "0x1",
+    };
+
+    const missing = parseTradeForView({ ...base, maker_fee: null } as any, 31704);
+    expect(missing.feeKnown).toBe(false);
+    expect(missing.feeUsd).toBe(0);
+
+    const explicitZero = parseTradeForView({ ...base, maker_fee: 0 } as any, 31704);
+    expect(explicitZero.feeKnown).toBe(true);
+    expect(explicitZero.feeUsd).toBe(0);
+
+    const emptyString = parseTradeForView({ ...base, maker_fee: "" } as any, 31704);
+    expect(emptyString.feeKnown).toBe(false);
+
+    const nan = parseTradeForView({ ...base, maker_fee: Number.NaN } as any, 31704);
+    expect(nan.feeKnown).toBe(false);
   });
 
   it("calculates exact fees and hedge metrics for real Premium Account trades (maker_fee=120)", () => {
@@ -1250,6 +1284,98 @@ describe("Hedge Matching Engine", () => {
   });
 
   describe("Date Filtering & Robinhood Promo Weeks Integration", () => {
+    it("detects a split delta-neutral hedge (per-venue open exposure remains)", () => {
+      const t0 = Date.UTC(2026, 7, 15, 12, 0, 0);
+      const entryFilter = {
+        startTimestampMs: t0,
+        endTimestampMs: t0 + 3600_000,
+      };
+      const rhOpen = mockTrade({
+        tradeId: "rh-open",
+        side: "BUY",
+        size: 10,
+        timestampMs: t0 + 1000,
+      });
+      const coreOpen = mockTrade({
+        tradeId: "core-open",
+        side: "SELL",
+        size: 10,
+        timestampMs: t0 + 1100,
+      });
+      const rhClose = mockTrade({
+        tradeId: "rh-close",
+        side: "SELL",
+        size: 10,
+        timestampMs: t0 + 7200_000,
+      });
+      const coreClose = mockTrade({
+        tradeId: "core-close",
+        side: "BUY",
+        size: 10,
+        timestampMs: t0 + 7200_100,
+      });
+
+      // Only the opening legs are in the window: RH +10, Core -10.
+      expect(hasOpenVolumeImbalance([rhOpen], [coreOpen], entryFilter)).toBe(true);
+      // All Time sees the still-open hedge as well.
+      expect(hasOpenVolumeImbalance([rhOpen], [coreOpen], null)).toBe(true);
+
+      const completeFilter = {
+        startTimestampMs: t0,
+        endTimestampMs: t0 + 8 * 3600_000,
+      };
+      expect(hasOpenVolumeImbalance([rhOpen, rhClose], [coreOpen, coreClose], completeFilter)).toBe(
+        false,
+      );
+      expect(hasOpenVolumeImbalance([rhOpen, rhClose], [coreOpen, coreClose], null)).toBe(false);
+    });
+
+    it("detects open rows, ignores spot, and keeps subaccounts separate", () => {
+      const open = {
+        ...makeMockHedgePair("open", 1000, 0, 0),
+        marketKind: "perps",
+        rhUserAccountId: 1,
+        coreUserAccountId: 2,
+      } as HedgePair;
+      const close = {
+        ...open,
+        id: "close",
+        rhSide: "SELL",
+        coreSide: "BUY",
+      } as HedgePair;
+
+      expect(hasOpenVolumeImbalanceFromRows([open], [])).toBe(true);
+      expect(hasOpenVolumeImbalanceFromRows([open, close], [])).toBe(false);
+      expect(hasOpenVolumeImbalanceFromRows([{ ...open, marketKind: "spot" }], [])).toBe(false);
+
+      const otherAccount = {
+        ...open,
+        id: "other",
+        rhUserAccountId: 3,
+        coreUserAccountId: 4,
+      } as HedgePair;
+      expect(hasOpenVolumeImbalanceFromRows([open, otherAccount], [])).toBe(true);
+    });
+
+    it("excludes spot rows from the pair vs realized reconciliation", () => {
+      const perp = {
+        ...makeMockHedgePair("perp", 1000, 10, 2),
+        marketKind: "perps",
+        rhRealizedPnlUsd: 6,
+        coreRealizedPnlUsd: 3,
+      } as HedgePair;
+      const spot = {
+        ...makeMockHedgePair("spot", 1000, 100, 5),
+        marketKind: "spot",
+      } as HedgePair;
+
+      const result = reconcileHedgeRows([perp, spot], []);
+      expect(result.pricePnlUsd).toBe(10);
+      expect(result.exchangeRealizedUsd).toBe(9);
+      expect(result.diffUsd).toBe(1);
+      expect(result.perpFeesUsd).toBe(2);
+    });
+
     it("filters matched hedge pairs by Robinhood Campaign week preset and recomputes summary metrics", () => {
       // Week 1: 2026-08-10 00:00:00 UTC to 2026-08-20 00:00:00 UTC
       const week1Timestamp = Date.UTC(2026, 7, 15, 12, 0, 0); // Aug 15, 2026
@@ -1864,6 +1990,39 @@ describe("Hedge Matching Engine", () => {
       // avgOiUsd = 40,000,000 / 10,000 = $4,000
       expect(res.avgOiUsd).toBe(4000);
       expect(res.currentOpenOiUsd).toBe(0);
+    });
+
+    it("accepts funding timestamps already normalized to milliseconds", () => {
+      const baseMs = 1_727_863_200_000;
+      const tClose = mockTrade({
+        tradeId: "tCloseMs",
+        marketSymbol: "NVDA",
+        marketId: 15,
+        size: 100,
+        price: 200,
+        side: "SELL",
+        timestampMs: baseMs + 2000,
+      });
+      const fundingHistory = [
+        {
+          timestamp: baseMs,
+          market_id: 15,
+          funding_id: 1,
+          change: "-0.20",
+          rate: "0.00001",
+          position_size: "100.0000",
+          position_side: "long" as const,
+          discount: "0.000000",
+        },
+      ];
+      const filter = {
+        startTimestampMs: baseMs,
+        endTimestampMs: baseMs + 10000,
+        presetId: "week-9",
+      };
+
+      const res = calculateAccountAverageOi([tClose], filter, baseMs + 10000, fundingHistory);
+      expect(res.avgOiUsd).toBe(4000);
     });
 
     it("calculates accurate OI for market held throughout week with 0 trades from fundingHistory", () => {
@@ -3295,7 +3454,7 @@ describe("Hedge Matching Engine", () => {
       expect(stitched.withdrawals![1].id).toBe("w-1");
     });
 
-    it("calculateHedgeMetrics subtracts valid withdrawal fees from totalNetPnlUsd and ignores failed/refunded", () => {
+    it("keeps withdrawal fees separate from trading totalNetPnlUsd and ignores failed/refunded", () => {
       const pair: HedgePair = {
         id: "hedge-1",
         marketSymbol: "ETH",
@@ -3396,8 +3555,9 @@ describe("Hedge Matching Engine", () => {
       expect(metrics.coreTotalWithdrawalFeesUsd).toBe(0.5);
       expect(metrics.totalWithdrawalFeesUsd).toBe(2.0);
       expect(metrics.withdrawalsCount).toBe(2);
-      // Net PnL = Price PnL ($10) + Funding ($0) - Fees ($3) - Withdrawal Fees ($2) = $5
-      expect(metrics.totalNetPnlUsd).toBe(5);
+      // Net PnL is trading-only: Price PnL ($10) + Funding ($0) - Fees ($3) = $7.
+      // Withdrawal fees are a separate cash-movement metric.
+      expect(metrics.totalNetPnlUsd).toBe(7);
     });
 
     it("updateHedgeExecutiveMetrics updates withdrawals with separate RH and Core counts", () => {
@@ -3453,7 +3613,7 @@ describe("Hedge Matching Engine", () => {
       expect(elements.withdrawals.title).toContain(
         "Withdrawals: RH: 2, Core: 1 · Total Fee: $3.00",
       );
-      expect(elements.netPnl.title).toContain("- Withdraw Fees: $3.00");
+      expect(elements.netPnl.title).toContain("Withdraw fees (separate): $3.00");
     });
 
     it("updateIndividualAccountMetrics updates withdrawals with count", () => {

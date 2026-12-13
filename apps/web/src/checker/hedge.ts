@@ -1,4 +1,10 @@
-import { formatSlashMonthDay, getRobinhoodPromoWeeks, type DateRangePreset } from "./date_filter";
+import {
+  formatSlashMonthDay,
+  getRobinhoodPromoWeeks,
+  isTradeInDateRange,
+  type DateRangePreset,
+} from "./date_filter";
+import { normalizeTimestampMs } from "./api";
 import type {
   AccountAverageOiResult,
   AccountDailyStat,
@@ -36,27 +42,28 @@ interface WorkingTrade {
  */
 function getTradeOrderAggregationKey(trade: ParsedTradeView): string {
   const raw = trade.raw as any;
+  const accountKey = trade.userAccountId != null ? String(trade.userAccountId) : "unknown";
 
   if (raw) {
     if (trade.side === "BUY") {
       const bidId = raw.bid_id_str || (raw.bid_id != null ? String(raw.bid_id) : "");
       if (bidId && bidId !== "0") {
-        return `order_${bidId}_${trade.marketId}_${trade.side}`;
+        return `order_${bidId}_${trade.marketId}_${trade.side}_${accountKey}`;
       }
       const bidClientId =
         raw.bid_client_id_str || (raw.bid_client_id != null ? String(raw.bid_client_id) : "");
       if (bidClientId && bidClientId !== "0") {
-        return `client_${bidClientId}_${trade.marketId}_${trade.side}`;
+        return `client_${bidClientId}_${trade.marketId}_${trade.side}_${accountKey}`;
       }
     } else {
       const askId = raw.ask_id_str || (raw.ask_id != null ? String(raw.ask_id) : "");
       if (askId && askId !== "0") {
-        return `order_${askId}_${trade.marketId}_${trade.side}`;
+        return `order_${askId}_${trade.marketId}_${trade.side}_${accountKey}`;
       }
       const askClientId =
         raw.ask_client_id_str || (raw.ask_client_id != null ? String(raw.ask_client_id) : "");
       if (askClientId && askClientId !== "0") {
-        return `client_${askClientId}_${trade.marketId}_${trade.side}`;
+        return `client_${askClientId}_${trade.marketId}_${trade.side}_${accountKey}`;
       }
     }
   }
@@ -65,7 +72,7 @@ function getTradeOrderAggregationKey(trade: ParsedTradeView): string {
   const timeKey =
     trade.raw?.transaction_time != null ? `${trade.raw.transaction_time}` : `${trade.timestampMs}`;
 
-  return `${timeKey}_${trade.marketId}_${trade.side}`;
+  return `${timeKey}_${trade.marketId}_${trade.side}_${accountKey}`;
 }
 
 /**
@@ -123,6 +130,7 @@ export function aggregateTradesByOrder(trades: ParsedTradeView[]): ParsedTradeVi
     let totalUsdValue = 0;
     let totalRealizedPnl = 0;
     let totalFeeUsd = 0;
+    let hasKnownFees = true;
     let totalFundingUsd: number | null = null;
     let hasGroupFunding = false;
 
@@ -131,6 +139,7 @@ export function aggregateTradesByOrder(trades: ParsedTradeView[]): ParsedTradeVi
       totalUsdValue += fill.usdValue;
       totalRealizedPnl += fill.realizedPnl;
       totalFeeUsd += fill.feeUsd;
+      if (fill.feeKnown === false) hasKnownFees = false;
       if (fill.fundingUsd !== null && fill.fundingUsd !== undefined) {
         totalFundingUsd = (totalFundingUsd || 0) + fill.fundingUsd;
         hasGroupFunding = true;
@@ -159,6 +168,7 @@ export function aggregateTradesByOrder(trades: ParsedTradeView[]): ParsedTradeVi
       usdValue: totalUsdValue,
       realizedPnl: totalRealizedPnl,
       feeUsd: totalFeeUsd,
+      feeKnown: hasKnownFees,
       fundingUsd: hasGroupFunding ? totalFundingUsd : null,
       txHash: leadTrade.txHash,
       txHashShort: leadTrade.txHashShort,
@@ -359,6 +369,16 @@ export function matchHedgeTrades(
             : 0;
         const totalFeesUsd = rhFeePro + coreFeePro;
 
+        // Pro-rated exchange realized PnL for this matched slice. Opening
+        // slices legitimately have realizedPnl = 0; closing slices carry the
+        // entry-basis PnL reported by Lighter.
+        const rhRealizedPro =
+          rhItem.trade.size > 0 ? (rhItem.trade.realizedPnl / rhItem.trade.size) * matchedSize : 0;
+        const coreRealizedPro =
+          bestCandidate.trade.size > 0
+            ? (bestCandidate.trade.realizedPnl / bestCandidate.trade.size) * matchedSize
+            : 0;
+
         // Pro-rated funding based on matched size
         const rhHasFunding =
           rhItem.trade.fundingUsd !== null && rhItem.trade.fundingUsd !== undefined;
@@ -395,6 +415,7 @@ export function matchHedgeTrades(
         pairs.push({
           id: `pair-${rhItem.trade.tradeId}-${bestCandidate.trade.tradeId}-${pairCounter++}`,
           marketSymbol: market,
+          marketKind: rhItem.trade.marketKind,
           matchedSize,
           rhTradeId: rhItem.trade.tradeId,
           rhUserAccountId: rhItem.trade.userAccountId,
@@ -402,6 +423,8 @@ export function matchHedgeTrades(
           rhPrice: rhItem.trade.price,
           rhSize: rhItem.trade.size,
           rhFeeUsd: rhFeePro,
+          rhFeeKnown: rhItem.trade.feeKnown !== false,
+          rhRealizedPnlUsd: rhRealizedPro,
           rhFundingUsd: rhFundingPro,
           rhTimestampMs: rhItem.trade.timestampMs,
           rhTimeFormatted: rhItem.trade.timeFormatted,
@@ -414,6 +437,8 @@ export function matchHedgeTrades(
           corePrice: bestCandidate.trade.price,
           coreSize: bestCandidate.trade.size,
           coreFeeUsd: coreFeePro,
+          coreFeeKnown: bestCandidate.trade.feeKnown !== false,
+          coreRealizedPnlUsd: coreRealizedPro,
           coreFundingUsd: coreFundingPro,
           coreTimestampMs: bestCandidate.trade.timestampMs,
           coreTimeFormatted: bestCandidate.trade.timeFormatted,
@@ -425,6 +450,7 @@ export function matchHedgeTrades(
           priceDelta,
           pricePnlUsd,
           totalFeesUsd,
+          feesKnown: rhItem.trade.feeKnown !== false && bestCandidate.trade.feeKnown !== false,
           totalFundingUsd,
           netPnlUsd,
           notionalUsd,
@@ -451,6 +477,7 @@ export function matchHedgeTrades(
           userAccountId: rhItem.trade.userAccountId,
           network: "RH",
           marketSymbol: market,
+          marketKind: rhItem.trade.marketKind,
           side: rhItem.trade.side,
           role: rhItem.trade.role,
           unhedgedSize: rhItem.remainingSize,
@@ -461,6 +488,7 @@ export function matchHedgeTrades(
             rhItem.trade.size > 0
               ? (rhItem.trade.feeUsd / rhItem.trade.size) * rhItem.remainingSize
               : 0,
+          feeKnown: rhItem.trade.feeKnown !== false,
           fundingUsd:
             rhItem.trade.fundingUsd !== null &&
             rhItem.trade.fundingUsd !== undefined &&
@@ -488,6 +516,7 @@ export function matchHedgeTrades(
           userAccountId: coreItem.trade.userAccountId,
           network: "CORE",
           marketSymbol: market,
+          marketKind: coreItem.trade.marketKind,
           side: coreItem.trade.side,
           role: coreItem.trade.role,
           unhedgedSize: coreItem.remainingSize,
@@ -498,6 +527,7 @@ export function matchHedgeTrades(
             coreItem.trade.size > 0
               ? (coreItem.trade.feeUsd / coreItem.trade.size) * coreItem.remainingSize
               : 0,
+          feeKnown: coreItem.trade.feeKnown !== false,
           fundingUsd:
             coreItem.trade.fundingUsd !== null &&
             coreItem.trade.fundingUsd !== undefined &&
@@ -542,6 +572,112 @@ export function matchHedgeTrades(
   return { pairs, unhedged, metrics };
 }
 
+/**
+ * Returns true when the active date filter cuts a position lifecycle.
+ * Net signed size is checked separately on RH and Core: a delta-neutral
+ * hedge can have +10 on one venue and -10 on the other, which must still
+ * warn if the window contains only the opening (or only the closing) side.
+ * With filter === null (All Time) this also detects positions still open at
+ * the end of the loaded history.
+ */
+export function hasOpenVolumeImbalance(
+  rhTrades: ParsedTradeView[],
+  coreTrades: ParsedTradeView[],
+  filter: { startTimestampMs: number | null; endTimestampMs: number | null } | null,
+): boolean {
+  const venueHasOpenVolume = (trades: ParsedTradeView[]): boolean => {
+    const netByMarket = new Map<string, number>();
+    for (const t of trades) {
+      if (t.marketKind === "spot") continue;
+      if (filter && !isTradeInDateRange(t.timestampMs, filter)) continue;
+      const key = `${t.userAccountId ?? "?"}:${(t.marketSymbol || `#${t.marketId}`).toUpperCase()}`;
+      const delta = t.side === "BUY" ? t.size : -t.size;
+      netByMarket.set(key, (netByMarket.get(key) || 0) + delta);
+    }
+    return Array.from(netByMarket.values()).some((net) => Math.abs(net) > 1e-6);
+  };
+
+  return venueHasOpenVolume(rhTrades) || venueHasOpenVolume(coreTrades);
+}
+
+/**
+ * Row-aligned variant used by the controller: only pairs/unhedged rows that
+ * actually passed the date filter participate, so a UTC-boundary leg cannot
+ * create a false warning. Spot rows are ignored and subaccounts are kept apart.
+ */
+export function hasOpenVolumeImbalanceFromRows(
+  pairs: HedgePair[],
+  unhedged: UnhedgedTrade[],
+): boolean {
+  const netByVenueAccountMarket = new Map<string, number>();
+
+  const add = (
+    venue: "RH" | "CORE",
+    accountId: number | undefined,
+    marketSymbol: string,
+    marketKind: string | undefined,
+    side: "BUY" | "SELL",
+    size: number,
+  ) => {
+    if (marketKind === "spot") return;
+    const key = `${venue}:${accountId ?? "?"}:${(marketSymbol || "UNKNOWN").toUpperCase()}`;
+    const delta = side === "BUY" ? size : -size;
+    netByVenueAccountMarket.set(key, (netByVenueAccountMarket.get(key) || 0) + delta);
+  };
+
+  for (const p of pairs) {
+    add("RH", p.rhUserAccountId, p.marketSymbol, p.marketKind, p.rhSide, p.matchedSize);
+    add("CORE", p.coreUserAccountId, p.marketSymbol, p.marketKind, p.coreSide, p.matchedSize);
+  }
+  for (const u of unhedged) {
+    add(u.network, u.userAccountId, u.marketSymbol, u.marketKind, u.side, u.unhedgedSize);
+  }
+
+  return Array.from(netByVenueAccountMarket.values()).some((net) => Math.abs(net) > 1e-6);
+}
+
+export interface HedgeRowsReconciliation {
+  pricePnlUsd: number;
+  exchangeRealizedUsd: number;
+  diffUsd: number;
+  perpFeesUsd: number;
+  hasOpenExposure: boolean;
+}
+
+/**
+ * Spot fills do not report exchange realized PnL on Lighter, so they must be
+ * excluded from the pair-spread vs realized reconciliation.
+ */
+export function reconcileHedgeRows(
+  pairs: HedgePair[],
+  unhedged: UnhedgedTrade[],
+): HedgeRowsReconciliation {
+  let pricePnlUsd = 0;
+  let exchangeRealizedUsd = 0;
+  let perpFeesUsd = 0;
+
+  for (const p of pairs) {
+    if (p.marketKind === "spot") continue;
+    pricePnlUsd += p.pricePnlUsd;
+    exchangeRealizedUsd += (p.rhRealizedPnlUsd ?? 0) + (p.coreRealizedPnlUsd ?? 0);
+    perpFeesUsd += p.totalFeesUsd;
+  }
+  for (const u of unhedged) {
+    if (u.marketKind === "spot") continue;
+    pricePnlUsd += u.realizedPnlUsd ?? 0;
+    exchangeRealizedUsd += u.realizedPnlUsd ?? 0;
+    perpFeesUsd += u.feeUsd;
+  }
+
+  return {
+    pricePnlUsd,
+    exchangeRealizedUsd,
+    diffUsd: pricePnlUsd - exchangeRealizedUsd,
+    perpFeesUsd,
+    hasOpenExposure: hasOpenVolumeImbalanceFromRows(pairs, unhedged),
+  };
+}
+
 export function calculateHedgeMetrics(
   pairs: HedgePair[],
   unhedged: UnhedgedTrade[],
@@ -563,6 +699,7 @@ export function calculateHedgeMetrics(
   let rhUnhedgedRealizedPnlUsd = 0;
   let coreUnhedgedRealizedPnlUsd = 0;
   let totalFeesUsd = 0;
+  let hasUnknownFees = false;
   let rhTotalFundingUsd: number | null = null;
   let coreTotalFundingUsd: number | null = null;
   let totalFundingUsd: number | null = null;
@@ -577,6 +714,7 @@ export function calculateHedgeMetrics(
     totalNetPnlUsd += p.netPnlUsd;
     totalPricePnlUsd += p.pricePnlUsd;
     totalFeesUsd += p.totalFeesUsd;
+    if (p.feesKnown === false) hasUnknownFees = true;
     if (p.rhFundingUsd !== null && p.rhFundingUsd !== undefined) {
       rhTotalFundingUsd = (rhTotalFundingUsd || 0) + p.rhFundingUsd;
       hasAnyFunding = true;
@@ -631,6 +769,7 @@ export function calculateHedgeMetrics(
       coreUnhedgedRealizedPnlUsd += unhedgedPnl;
     }
     totalFeesUsd += u.feeUsd; // Include unhedged trades' fees in total fees
+    if (u.feeKnown === false) hasUnknownFees = true;
     if (u.fundingUsd !== null && u.fundingUsd !== undefined) {
       hasAnyFunding = true;
       totalFundingUsd = (totalFundingUsd || 0) + u.fundingUsd;
@@ -680,14 +819,10 @@ export function calculateHedgeMetrics(
   const totalWithdrawalFeesUsd = rhTotalWithdrawalFeesUsd + coreTotalWithdrawalFeesUsd;
   const withdrawalsCount = rhWithdrawalsCount + coreWithdrawalsCount;
 
-  // Total Net PnL = Slippage (price delta PnL) + Unhedged realized PnL + Funding - Fees - Withdrawal Fees
+  // Total Net PnL = Slippage (price delta PnL) + Unhedged realized PnL + Funding - Fees.
+  // Withdrawal fees are deliberately excluded: they are a cash-movement cost, not trading PnL.
   const totalFundingComponent = hasAnyFunding && totalFundingUsd !== null ? totalFundingUsd : 0;
-  totalNetPnlUsd =
-    totalPricePnlUsd +
-    unhedgedRealizedPnlUsd +
-    totalFundingComponent -
-    totalFeesUsd -
-    totalWithdrawalFeesUsd;
+  totalNetPnlUsd = totalPricePnlUsd + unhedgedRealizedPnlUsd + totalFundingComponent - totalFeesUsd;
 
   const avgPnlBps = totalHedgedVolumeUsd > 0 ? (totalNetPnlUsd / totalHedgedVolumeUsd) * 10000 : 0;
 
@@ -720,6 +855,7 @@ export function calculateHedgeMetrics(
     unhedgedCoreVolumeUsd,
     unhedgedRhCount,
     unhedgedCoreCount,
+    hasUnknownFees,
     rhAccountIndex,
     coreAccountIndex,
     rhAccountIndices,
@@ -744,6 +880,7 @@ export function calculateSelectedHedgeMetrics(
   let totalPricePnlUsd = 0;
   let unhedgedRealizedPnlUsd = 0;
   let totalFeesUsd = 0;
+  let hasUnknownFees = false;
   let totalFundingUsd: number | null = null;
   let hasSelectedFunding = false;
   let totalMatchedSize = 0;
@@ -758,6 +895,7 @@ export function calculateSelectedHedgeMetrics(
     totalNetPnlUsd += p.netPnlUsd;
     totalPricePnlUsd += p.pricePnlUsd;
     totalFeesUsd += p.totalFeesUsd;
+    if (p.feesKnown === false) hasUnknownFees = true;
     if (p.totalFundingUsd !== null && p.totalFundingUsd !== undefined) {
       totalFundingUsd = (totalFundingUsd || 0) + p.totalFundingUsd;
       hasSelectedFunding = true;
@@ -778,6 +916,7 @@ export function calculateSelectedHedgeMetrics(
     }
     unhedgedRealizedPnlUsd += u.realizedPnlUsd ?? 0;
     totalFeesUsd += u.feeUsd;
+    if (u.feeKnown === false) hasUnknownFees = true;
     if (u.fundingUsd !== null && u.fundingUsd !== undefined) {
       totalFundingUsd = (totalFundingUsd || 0) + u.fundingUsd;
       hasSelectedFunding = true;
@@ -812,6 +951,7 @@ export function calculateSelectedHedgeMetrics(
     totalPricePnlUsd,
     unhedgedRealizedPnlUsd,
     totalFeesUsd,
+    hasUnknownFees,
     totalFundingUsd,
     avgPnlBps,
     totalMatchedSize,
@@ -983,7 +1123,9 @@ export function calculateAccountAverageOi(
   nowMs = Date.now(),
   fundingHistory?: PositionFundingRecord[],
 ): AccountAverageOiResult {
-  const sortedFunding = (fundingHistory || []).toSorted((a, b) => a.timestamp - b.timestamp);
+  const sortedFunding = (fundingHistory || []).toSorted(
+    (a, b) => normalizeTimestampMs(a.timestamp) - normalizeTimestampMs(b.timestamp),
+  );
 
   // Filter out spot trades if any (open interest only applies to perpetual contracts)
   const perpTrades = allTrades.filter(
@@ -1074,7 +1216,9 @@ export function calculateAccountAverageOi(
     // Check if we have an initial position prior to the first trade from funding_history
     if (marketFunding.length > 0) {
       const firstTradeTime = groupTrades.length > 0 ? groupTrades[0].timestampMs : Infinity;
-      const priorFundings = marketFunding.filter((f) => f.timestamp * 1000 <= firstTradeTime);
+      const priorFundings = marketFunding.filter(
+        (f) => normalizeTimestampMs(f.timestamp) <= firstTradeTime,
+      );
 
       if (priorFundings.length > 0) {
         const earliestRec = priorFundings[0];
@@ -1096,7 +1240,7 @@ export function calculateAccountAverageOi(
           currentOi = Math.abs(pos) * entryPrice;
 
           // Starting timestamp: use earliest funding record or dateFilter start if applicable
-          let startTimeMs = earliestRec.timestamp * 1000;
+          let startTimeMs = normalizeTimestampMs(earliestRec.timestamp);
           if (dateFilter?.startTimestampMs && dateFilter.startTimestampMs < startTimeMs) {
             startTimeMs = dateFilter.startTimestampMs;
           }
@@ -1109,10 +1253,10 @@ export function calculateAccountAverageOi(
       // Market has funding records but no trades (e.g. position was held throughout without trading)
       for (let i = 0; i < marketFunding.length; i++) {
         const f = marketFunding[i];
-        const fTime = f.timestamp * 1000;
+        const fTime = normalizeTimestampMs(f.timestamp);
         const nextTime =
           i + 1 < marketFunding.length
-            ? marketFunding[i + 1].timestamp * 1000
+            ? normalizeTimestampMs(marketFunding[i + 1].timestamp)
             : Math.max(fTime + 3600000, nowMs);
         const fSize = Number(f.position_size) || 0;
         let fPrice = 0;
@@ -1282,7 +1426,9 @@ export function calculateAccountDailyStats(
   nowMs = Date.now(),
   fundingHistory?: PositionFundingRecord[],
 ): AccountDailyStat[] {
-  const sortedFunding = (fundingHistory || []).toSorted((a, b) => a.timestamp - b.timestamp);
+  const sortedFunding = (fundingHistory || []).toSorted(
+    (a, b) => normalizeTimestampMs(a.timestamp) - normalizeTimestampMs(b.timestamp),
+  );
 
   // Filter out spot trades if any (open interest & position duration apply to perps)
   const perpTrades = allTrades.filter(
@@ -1414,7 +1560,9 @@ export function calculateAccountDailyStats(
 
     if (marketFunding.length > 0) {
       const firstTradeTime = groupTrades.length > 0 ? groupTrades[0].timestampMs : Infinity;
-      const priorFundings = marketFunding.filter((f) => f.timestamp * 1000 <= firstTradeTime);
+      const priorFundings = marketFunding.filter(
+        (f) => normalizeTimestampMs(f.timestamp) <= firstTradeTime,
+      );
 
       if (priorFundings.length > 0) {
         const earliestRec = priorFundings[0];
@@ -1424,7 +1572,7 @@ export function calculateAccountDailyStats(
 
         if (initSize > EPSILON) {
           pos = isLong ? initSize : -initSize;
-          let startTimeMs = earliestRec.timestamp * 1000;
+          let startTimeMs = normalizeTimestampMs(earliestRec.timestamp);
           if (dateFilter?.startTimestampMs && dateFilter.startTimestampMs < startTimeMs) {
             startTimeMs = dateFilter.startTimestampMs;
           }
@@ -1434,9 +1582,9 @@ export function calculateAccountDailyStats(
     }
 
     if (groupTrades.length === 0 && marketFunding.length > 0) {
-      const fStart = marketFunding[0].timestamp * 1000;
+      const fStart = normalizeTimestampMs(marketFunding[0].timestamp);
       const fEnd = Math.max(
-        marketFunding[marketFunding.length - 1].timestamp * 1000 + 3600000,
+        normalizeTimestampMs(marketFunding[marketFunding.length - 1].timestamp) + 3600000,
         nowMs,
       );
       allHoldingIntervals.push({ start: fStart, end: fEnd });
@@ -1612,9 +1760,13 @@ export function calculateMarketHoldingDuration(
 
     // Initialize open lots from prior funding if available
     if (fundingHistory && fundingHistory.length > 0) {
-      const sortedFunding = fundingHistory.toSorted((a, b) => a.timestamp - b.timestamp);
+      const sortedFunding = fundingHistory.toSorted(
+        (a, b) => normalizeTimestampMs(a.timestamp) - normalizeTimestampMs(b.timestamp),
+      );
       const firstTradeTime = groupTrades.length > 0 ? groupTrades[0].timestampMs : Infinity;
-      const priorFundings = sortedFunding.filter((f) => f.timestamp * 1000 <= firstTradeTime);
+      const priorFundings = sortedFunding.filter(
+        (f) => normalizeTimestampMs(f.timestamp) <= firstTradeTime,
+      );
 
       if (priorFundings.length > 0) {
         const earliestRec = priorFundings[0];
@@ -1623,7 +1775,7 @@ export function calculateMarketHoldingDuration(
         const isLong = latestPrior.position_side === "long";
 
         if (initSize > EPSILON) {
-          let startTimeMs = earliestRec.timestamp * 1000;
+          let startTimeMs = normalizeTimestampMs(earliestRec.timestamp);
           if (dateFilter?.startTimestampMs && dateFilter.startTimestampMs < startTimeMs) {
             startTimeMs = dateFilter.startTimestampMs;
           }

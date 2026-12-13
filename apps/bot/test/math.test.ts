@@ -6,6 +6,9 @@ import {
   computePositionsFingerprint,
   packPositions,
   unpackPosition,
+  computeAccountBalance,
+  parseFiniteNumber,
+  reconcileCachedBalance,
 } from "../src/lighter/math";
 import { LighterPosition } from "../src/types";
 
@@ -280,5 +283,89 @@ describe("computePositionsFingerprint and pack/unpack", () => {
 
     const rePacked = packPositions([legacyTuple]);
     expect(rePacked).toEqual([[1, "BTC", 1, 60000, 0.5, 45000, 60000, 0]]);
+  });
+});
+
+describe("computeAccountBalance", () => {
+  it("includes isolated allocated margin in the displayed balance", () => {
+    const balance = computeAccountBalance({
+      collateral: 2.38,
+      totalAssetValue: 2324.16,
+      allocatedMargin: 2322.56,
+      unrealizedPnl: -0.78,
+    });
+
+    expect(balance.equity).toBeCloseTo(2324.16, 2);
+    expect(balance.margin).toBeCloseTo(2324.94, 2);
+    expect(balance.freeCollateral).toBeCloseTo(2.38, 2);
+    expect(balance.allocatedMargin).toBeCloseTo(2322.56, 2);
+    expect(balance.unrealizedPnl).toBeCloseTo(-0.78, 2);
+  });
+
+  it("falls back to collateral + allocated margin + UnPnL when TAV is absent", () => {
+    const balance = computeAccountBalance({
+      collateral: 100,
+      allocatedMargin: 900,
+      unrealizedPnl: 50,
+    });
+    expect(balance.equity).toBeCloseTo(1050, 2);
+    expect(balance.margin).toBeCloseTo(1000, 2);
+  });
+
+  it("does not turn a valid zero TAV into null", () => {
+    expect(parseFiniteNumber("0.00")).toBe(0);
+    expect(parseFiniteNumber(0)).toBe(0);
+    expect(parseFiniteNumber("")).toBeNull();
+    expect(parseFiniteNumber(undefined)).toBeNull();
+    expect(parseFiniteNumber("abc")).toBeNull();
+  });
+
+  it("treats TAV=0 with live collateral as a missing D1 placeholder", () => {
+    const balance = computeAccountBalance({
+      collateral: 1000,
+      totalAssetValue: 0,
+      allocatedMargin: 2322,
+      unrealizedPnl: -5,
+    });
+    expect(balance.equity).toBeCloseTo(3317, 2);
+    expect(balance.margin).toBeCloseTo(3322, 2);
+    expect(balance.allocatedMargin).toBeCloseTo(2322, 2);
+  });
+
+  it("keeps explicit allocated margin instead of relabeling spot assets", () => {
+    const balance = computeAccountBalance({
+      collateral: 1000,
+      totalAssetValue: 5000,
+      allocatedMargin: 2000,
+      unrealizedPnl: 0,
+    });
+    expect(balance.margin).toBeCloseTo(5000, 2);
+    expect(balance.allocatedMargin).toBeCloseTo(2000, 2);
+  });
+
+  it("keeps Equity = Balance + live UnPnL for a cached snapshot", () => {
+    const snapshot = computeAccountBalance({
+      collateral: 2.38,
+      totalAssetValue: 2324.94,
+      unrealizedPnl: 0.5,
+    });
+    const liveUnPnl = -0.78;
+    const reconciled = reconcileCachedBalance(snapshot, liveUnPnl);
+
+    expect(reconciled.margin).toBeCloseTo(2324.44, 2);
+    expect(reconciled.equity).toBeCloseTo(reconciled.margin + liveUnPnl, 2);
+    expect(reconciled.unrealizedPnl).toBe(liveUnPnl);
+  });
+
+  it("keeps explicit zero allocated margin for a cached account without positions", () => {
+    const snapshot = computeAccountBalance({
+      collateral: 100,
+      totalAssetValue: 500,
+      allocatedMargin: 0,
+      unrealizedPnl: 0,
+    });
+    const reconciled = reconcileCachedBalance(snapshot, 0);
+    expect(reconciled.allocatedMargin).toBe(0);
+    expect(reconciled.margin).toBeCloseTo(500, 2);
   });
 });

@@ -293,4 +293,272 @@ describe("Checker: API & Calculations", () => {
     expect(trades[0].fundingUsd).toBeNull();
     expect(trades[1].fundingUsd).toBeNull();
   });
+
+  it("matches ETH funding when market_id is 0 (falsy market id)", async () => {
+    const { processTradesFundingHistory } = await import("../src/checker/api");
+
+    const baseTime = 1700000000000;
+    const trades: any[] = [
+      {
+        tradeId: "eth-open",
+        timestampMs: baseTime,
+        marketId: 0,
+        marketSymbol: "ETH",
+        side: "BUY",
+        size: 1.0,
+        fundingUsd: null,
+      },
+      {
+        tradeId: "eth-close",
+        timestampMs: baseTime + 2 * 3600000,
+        marketId: 0,
+        marketSymbol: "ETH",
+        side: "SELL",
+        size: 1.0,
+        fundingUsd: null,
+      },
+    ];
+    const fundingHistory: any[] = [
+      {
+        funding_id: 1,
+        market_id: 0,
+        timestamp: Math.floor((baseTime + 3600000) / 1000),
+        change: "-2.13",
+        position_size: "1",
+        position_side: "long",
+      },
+    ];
+
+    const res = processTradesFundingHistory(trades, fundingHistory);
+    expect(res.hasFundingHistory).toBe(true);
+    expect(trades[1].fundingUsd).toBeCloseTo(-2.13, 4);
+    expect(res.totalFundingUsd).toBeCloseTo(-2.13, 4);
+  });
+
+  it("includes funding that settles shortly after the closing fill", async () => {
+    const { processTradesFundingHistory } = await import("../src/checker/api");
+
+    const baseTime = 1700000000000;
+    const closeTime = baseTime + 2 * 3600000;
+    const trades: any[] = [
+      {
+        tradeId: "open",
+        timestampMs: baseTime,
+        marketId: 1,
+        marketSymbol: "BTC",
+        side: "BUY",
+        size: 1.0,
+        fundingUsd: null,
+      },
+      {
+        tradeId: "close",
+        timestampMs: closeTime,
+        marketId: 1,
+        marketSymbol: "BTC",
+        side: "SELL",
+        size: 1.0,
+        fundingUsd: null,
+      },
+    ];
+    const fundingHistory: any[] = [
+      {
+        funding_id: 1,
+        market_id: 1,
+        timestamp: Math.floor((closeTime + 30_000) / 1000),
+        change: "-1.25",
+        position_size: "1",
+        position_side: "long",
+      },
+    ];
+
+    processTradesFundingHistory(trades, fundingHistory);
+    expect(trades[1].fundingUsd).toBeCloseTo(-1.25, 4);
+  });
+
+  it("does not pull funding past the next trade into a closed position", async () => {
+    const { processTradesFundingHistory } = await import("../src/checker/api");
+
+    const baseTime = 1700000000000;
+    const closeTime = baseTime + 2 * 3600000;
+    const reopenTime = closeTime + 20_000;
+    const trades: any[] = [
+      {
+        tradeId: "open",
+        timestampMs: baseTime,
+        marketId: 1,
+        marketSymbol: "BTC",
+        side: "BUY",
+        size: 1.0,
+        fundingUsd: null,
+      },
+      {
+        tradeId: "close",
+        timestampMs: closeTime,
+        marketId: 1,
+        marketSymbol: "BTC",
+        side: "SELL",
+        size: 1.0,
+        fundingUsd: null,
+      },
+      {
+        tradeId: "reopen",
+        timestampMs: reopenTime,
+        marketId: 1,
+        marketSymbol: "BTC",
+        side: "BUY",
+        size: 1.0,
+        fundingUsd: null,
+      },
+    ];
+    const fundingHistory: any[] = [
+      {
+        funding_id: 1,
+        market_id: 1,
+        timestamp: Math.floor((closeTime + 30_000) / 1000),
+        change: "-9.99",
+        position_size: "1",
+        position_side: "long",
+      },
+    ];
+
+    processTradesFundingHistory(trades, fundingHistory);
+    expect(trades[1].fundingUsd).toBe(0);
+  });
+
+  it("does not apply the settlement grace window to a partial trim or flip", async () => {
+    const { processTradesFundingHistory } = await import("../src/checker/api");
+
+    const baseTime = 1700000000000;
+    const trimTime = baseTime + 2 * 3600000;
+    const trades: any[] = [
+      {
+        tradeId: "open",
+        timestampMs: baseTime,
+        marketId: 1,
+        marketSymbol: "BTC",
+        side: "BUY",
+        size: 10.0,
+        fundingUsd: null,
+      },
+      {
+        tradeId: "trim",
+        timestampMs: trimTime,
+        marketId: 1,
+        marketSymbol: "BTC",
+        side: "SELL",
+        size: 4.0,
+        fundingUsd: null,
+      },
+    ];
+    const fundingHistory: any[] = [
+      {
+        funding_id: 1,
+        market_id: 1,
+        timestamp: Math.floor((trimTime + 30_000) / 1000),
+        change: "-5.00",
+        position_size: "6",
+        position_side: "long",
+      },
+    ];
+
+    processTradesFundingHistory(trades, fundingHistory);
+    expect(trades[1].fundingUsd).toBe(0);
+  });
+
+  it("initializes a pre-history position before deciding on a full-close grace window", async () => {
+    const { processTradesFundingHistory } = await import("../src/checker/api");
+
+    const closeTime = 1700000000000 + 3 * 3600000;
+    const trades: any[] = [
+      {
+        tradeId: "prehistory-close",
+        timestampMs: closeTime,
+        marketId: 1,
+        marketSymbol: "BTC",
+        side: "SELL",
+        size: 10.0,
+        fundingUsd: null,
+      },
+    ];
+    const fundingHistory: any[] = [
+      {
+        funding_id: 1,
+        market_id: 1,
+        timestamp: Math.floor((closeTime - 3600000) / 1000),
+        change: "-1.00",
+        position_size: "10",
+        position_side: "long",
+      },
+      {
+        funding_id: 2,
+        market_id: 1,
+        timestamp: Math.floor((closeTime + 30_000) / 1000),
+        change: "-2.00",
+        position_size: "10",
+        position_side: "long",
+      },
+    ];
+
+    processTradesFundingHistory(trades, fundingHistory);
+    expect(trades[0].fundingUsd).toBeCloseTo(-3.0, 4);
+  });
+
+  it("normalizes float dust so a later fill is not misclassified as a close", async () => {
+    const { processTradesFundingHistory } = await import("../src/checker/api");
+
+    const baseTime = 1700000000000;
+    const trades: any[] = [
+      {
+        tradeId: "open-a",
+        timestampMs: baseTime,
+        marketId: 1,
+        marketSymbol: "BTC",
+        side: "BUY",
+        size: 0.1,
+        fundingUsd: null,
+      },
+      {
+        tradeId: "open-b",
+        timestampMs: baseTime + 1000,
+        marketId: 1,
+        marketSymbol: "BTC",
+        side: "BUY",
+        size: 0.2,
+        fundingUsd: null,
+      },
+      {
+        tradeId: "close",
+        timestampMs: baseTime + 2 * 3600000,
+        marketId: 1,
+        marketSymbol: "BTC",
+        side: "SELL",
+        size: 0.3,
+        fundingUsd: null,
+      },
+      {
+        tradeId: "new-open",
+        timestampMs: baseTime + 2 * 3600000 + 1000,
+        marketId: 1,
+        marketSymbol: "BTC",
+        side: "SELL",
+        size: 0.1,
+        fundingUsd: null,
+      },
+    ];
+    const fundingHistory: any[] = [
+      {
+        funding_id: 1,
+        market_id: 1,
+        timestamp: Math.floor((baseTime + 3600000) / 1000),
+        change: "-1.00",
+        position_size: "0.3",
+        position_side: "long",
+      },
+    ];
+
+    processTradesFundingHistory(trades, fundingHistory);
+    expect(trades[2].isClose).toBe(true);
+    expect(trades[3].isClose).toBe(false);
+    expect(trades[3].fundingUsd).toBeNull();
+  });
 });

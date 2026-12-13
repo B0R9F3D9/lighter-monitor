@@ -9,8 +9,9 @@ export function formatMoney(num: number | undefined | null): string {
 }
 
 export function formatFee(fee: number | undefined | null): string {
-  if (fee === undefined || fee === null || isNaN(fee) || fee <= 0) return "$0.00";
-  if (fee < 0.01) return "$" + fee.toFixed(4);
+  if (fee === undefined || fee === null || isNaN(fee) || fee === 0) return "$0.00";
+  const abs = Math.abs(fee);
+  if (abs < 0.01) return `${fee < 0 ? "-" : ""}$${abs.toFixed(4)}`;
   return formatMoney(fee);
 }
 

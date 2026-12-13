@@ -16,6 +16,14 @@ export interface AccountSyncState {
   latestWithdrawId?: string;
   latestWithdrawTs?: number; // Normalized in milliseconds
   hasFullHistory: boolean;
+  /** True when the initial/full sync hit a paging/row cap. */
+  isFullHistoryPartial?: boolean;
+  /** True when the latest delta sync was cut by a cap/network error. */
+  isDeltaPartial?: boolean;
+  /** Derived UI flag: isFullHistoryPartial || isDeltaPartial. */
+  isHistoryPartial?: boolean;
+  /** Data-format version; older caches need a Full Resync. */
+  syncSchemaVersion?: number;
 }
 
 export interface AccountMetaRecord {
@@ -56,8 +64,8 @@ export interface LighterTrade {
   is_maker_ask: boolean;
   block_height: number;
   timestamp: number; // Unix timestamp in ms or sec
-  taker_fee?: number;
-  maker_fee?: number;
+  taker_fee?: number | null;
+  maker_fee?: number | null;
   transaction_time?: number; // Microseconds
   ask_account_pnl?: string;
   bid_account_pnl?: string;
@@ -139,6 +147,7 @@ export interface SyncResult {
   newFunding: PositionFundingRecord[];
   newWithdrawals: WithdrawalRecord[];
   isFullSync: boolean;
+  isHistoryPartial?: boolean;
   totalTradesInDb?: number;
   durationMs: number;
 }
@@ -160,6 +169,8 @@ export interface ParsedTradeView {
   usdValue: number;
   realizedPnl: number;
   feeUsd: number;
+  /** False when the API omitted the relevant maker/taker fee field. */
+  feeKnown?: boolean;
   fundingUsd?: number | null;
   isClose?: boolean;
   txHash: string;
@@ -172,6 +183,7 @@ export interface ParsedTradeView {
 export interface HedgePair {
   id: string;
   marketSymbol: string;
+  marketKind?: string;
   matchedSize: number;
 
   // RH Leg
@@ -181,6 +193,8 @@ export interface HedgePair {
   rhPrice: number;
   rhSize: number;
   rhFeeUsd: number;
+  rhFeeKnown?: boolean;
+  rhRealizedPnlUsd?: number;
   rhFundingUsd?: number | null;
   rhTimestampMs: number;
   rhTimeFormatted: string;
@@ -195,6 +209,8 @@ export interface HedgePair {
   corePrice: number;
   coreSize: number;
   coreFeeUsd: number;
+  coreFeeKnown?: boolean;
+  coreRealizedPnlUsd?: number;
   coreFundingUsd?: number | null;
   coreTimestampMs: number;
   coreTimeFormatted: string;
@@ -208,8 +224,9 @@ export interface HedgePair {
   priceDelta: number; // sellPrice - buyPrice
   pricePnlUsd: number; // (sellPrice - buyPrice) * matchedSize
   totalFeesUsd: number; // rhFeeUsd + coreFeeUsd
+  feesKnown?: boolean;
   totalFundingUsd?: number | null; // rhFundingUsd + coreFundingUsd
-  netPnlUsd: number; // pricePnlUsd - totalFeesUsd
+  netPnlUsd: number; // pricePnlUsd + funding - totalFeesUsd
   notionalUsd: number; // matchedSize * ((rhPrice + corePrice) / 2)
   pnlBps: number; // (netPnlUsd / notionalUsd) * 10000
   timeDeltaSec: number; // (coreTimestampMs - rhTimestampMs) / 1000
@@ -223,6 +240,7 @@ export interface UnhedgedTrade {
   userAccountId?: number;
   network: "RH" | "CORE";
   marketSymbol: string;
+  marketKind?: string;
   side: "BUY" | "SELL";
   role: "MAKER" | "TAKER";
   unhedgedSize: number;
@@ -230,6 +248,7 @@ export interface UnhedgedTrade {
   price: number;
   usdValue: number;
   feeUsd: number;
+  feeKnown?: boolean;
   fundingUsd?: number | null;
   realizedPnlUsd?: number; // Realized PnL of the unhedged portion (from exchange trade PnL)
   timestampMs: number;
@@ -248,6 +267,7 @@ export interface SelectedHedgeMetrics {
   totalPricePnlUsd: number;
   unhedgedRealizedPnlUsd?: number;
   totalFeesUsd: number;
+  hasUnknownFees?: boolean;
   totalFundingUsd?: number | null;
   avgPnlBps: number;
   totalMatchedSize: number;
@@ -268,6 +288,7 @@ export interface HedgeSummaryMetrics {
   rhUnhedgedRealizedPnlUsd?: number;
   coreUnhedgedRealizedPnlUsd?: number;
   totalFeesUsd: number;
+  hasUnknownFees?: boolean;
   totalFundingUsd?: number | null;
   rhTotalFundingUsd?: number | null;
   coreTotalFundingUsd?: number | null;

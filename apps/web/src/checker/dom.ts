@@ -569,7 +569,7 @@ export function updateHedgeExecutiveMetrics(
         ? ` + Unhedged PnL: ${unhedgedPnl > 0 ? "+" : ""}${formatMoney(unhedgedPnl)}`
         : "";
     const wFeeTotal = metrics.totalWithdrawalFeesUsd ?? 0;
-    const wStr = wFeeTotal > 0.0001 ? ` - Withdraw Fees: ${formatFee(wFeeTotal)}` : "";
+    const wStr = wFeeTotal > 0.0001 ? ` · Withdraw fees (separate): ${formatFee(wFeeTotal)}` : "";
     elements.netPnl.title = `Net PnL: ${sign}${formatMoney(metrics.totalNetPnlUsd)} = Slippage: ${slipSign}${formatMoney(metrics.totalPricePnlUsd)}${unhedgedStr} + Funding: ${fundSign}${formatMoney(fund)} - Fees: ${formatFee(metrics.totalFeesUsd)}${wStr}`;
   }
 
@@ -595,11 +595,17 @@ export function updateHedgeExecutiveMetrics(
   }
 
   if (elements.fees) {
-    elements.fees.textContent = formatFee(metrics.totalFeesUsd);
+    const feeSuffix = metrics.hasUnknownFees ? "*" : "";
+    elements.fees.textContent = `${formatFee(metrics.totalFeesUsd)}${feeSuffix}`;
     elements.fees.className =
       metrics.totalFeesUsd > 0.0001
         ? "font-bold text-white tabular-nums"
-        : "font-bold text-terminal-muted tabular-nums";
+        : metrics.totalFeesUsd < -0.0001
+          ? "font-bold text-terminal-emerald tabular-nums"
+          : "font-bold text-terminal-muted tabular-nums";
+    elements.fees.title = metrics.hasUnknownFees
+      ? "Some trades have no maker/taker fee field in the API response. Fees may be understated."
+      : `Trading fees: ${formatFee(metrics.totalFeesUsd)}`;
   }
 
   if (elements.withdrawals) {
@@ -1053,11 +1059,17 @@ export function updateHedgeSelectionMetrics(
   }
 
   if (elements.fees) {
-    elements.fees.textContent = formatFee(metrics.totalFeesUsd);
+    const feeSuffix = metrics.hasUnknownFees ? "*" : "";
+    elements.fees.textContent = `${formatFee(metrics.totalFeesUsd)}${feeSuffix}`;
     elements.fees.className =
       metrics.totalFeesUsd > 0.0001
         ? "font-bold text-white tabular-nums"
-        : "font-bold text-terminal-muted tabular-nums";
+        : metrics.totalFeesUsd < -0.0001
+          ? "font-bold text-terminal-emerald tabular-nums"
+          : "font-bold text-terminal-muted tabular-nums";
+    elements.fees.title = metrics.hasUnknownFees
+      ? "Some selected trades have no maker/taker fee field in the API response. Fees may be understated."
+      : `Trading fees: ${formatFee(metrics.totalFeesUsd)}`;
   }
 
   if (elements.funding) {

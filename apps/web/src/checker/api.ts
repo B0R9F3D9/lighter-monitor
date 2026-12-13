@@ -49,6 +49,13 @@ export function normalizeTimestampMs(ts: number): number {
   return ts < 1e11 ? ts * 1000 : ts;
 }
 
+/**
+ * Funding settlements can arrive a few seconds after the closing fill.
+ * A small grace window prevents that funding from being stranded on the next
+ * trade/cycle or dropped entirely.
+ */
+const FUNDING_SETTLEMENT_LAG_MS = 60_000;
+
 const STATIC_MARKET_MAP: Record<CheckerNetwork, Record<number, string>> = {
   rh: {
     0: "ETH",
@@ -182,7 +189,8 @@ export function processTradesFundingHistory(
   // Group trades and funding records by market identifier (marketId or marketSymbol)
   const tradesByMarket = new Map<string, ParsedTradeView[]>();
   for (const t of trades) {
-    const key = String(t.marketId || t.marketSymbol || "default");
+    // Use nullish coalescing: marketId === 0 is a valid ETH market.
+    const key = String(t.marketId ?? t.marketSymbol ?? "default");
     let list = tradesByMarket.get(key);
     if (!list) {
       list = [];
@@ -193,7 +201,8 @@ export function processTradesFundingHistory(
 
   const fundingsByMarket = new Map<string, PositionFundingRecord[]>();
   for (const f of fundingHistory) {
-    const key = String(f.market_id || "default");
+    // Use nullish coalescing: market_id === 0 is a valid ETH market.
+    const key = String(f.market_id ?? "default");
     let list = fundingsByMarket.get(key);
     if (!list) {
       list = [];
@@ -223,11 +232,10 @@ export function processTradesFundingHistory(
     let accumulatedFunding = 0;
     let fundIdx = 0;
 
-    for (const trade of mTrades) {
-      // Ingest all funding events up to this trade's timestamp
+    const ingestFundingUntil = (cutoffMs: number) => {
       while (
         fundIdx < mFundings.length &&
-        normalizeTimestampMs(mFundings[fundIdx].timestamp) <= trade.timestampMs
+        normalizeTimestampMs(mFundings[fundIdx].timestamp) <= cutoffMs
       ) {
         const f = mFundings[fundIdx];
         const changeVal = parseFloat(String(f.change)) || 0;
@@ -242,10 +250,33 @@ export function processTradesFundingHistory(
         }
         fundIdx++;
       }
+    };
+
+    for (let tradeIdx = 0; tradeIdx < mTrades.length; tradeIdx++) {
+      const trade = mTrades[tradeIdx];
+      const nextTrade = mTrades[tradeIdx + 1];
+
+      // First ingest funding up to the fill so a position opened before the
+      // loaded history can initialize currentPosition before close detection.
+      ingestFundingUntil(trade.timestampMs);
+
+      const tradeDelta = trade.side === "BUY" ? trade.size : -trade.size;
+      const isReducing =
+        (currentPosition > 0 && tradeDelta < 0) || (currentPosition < 0 && tradeDelta > 0);
+      const isFullClose = isReducing && Math.abs(currentPosition + tradeDelta) <= 1e-6;
+
+      // Apply the grace window only on a full close-to-zero fill; partial trims
+      // and flips keep their cutoff at fill time, otherwise a flip just before
+      // the hour pulls the new position's funding back into the old close.
+      if (isFullClose) {
+        const lagCutoff = trade.timestampMs + FUNDING_SETTLEMENT_LAG_MS;
+        const nextTradeCutoff = nextTrade
+          ? Math.max(trade.timestampMs, nextTrade.timestampMs - 1)
+          : Infinity;
+        ingestFundingUntil(Math.min(lagCutoff, nextTradeCutoff));
+      }
 
       // Check if trade closes part or all of the current position
-      const tradeDelta = trade.side === "BUY" ? trade.size : -trade.size;
-
       if (currentPosition > 0 && tradeDelta < 0) {
         // Closing or reducing Long position (SELL)
         const prevPos = currentPosition;
@@ -283,6 +314,11 @@ export function processTradesFundingHistory(
         trade.isClose = false;
         currentPosition += tradeDelta;
       }
+
+      // Kill float dust from fractional fills so the next opening fill is not
+      // misclassified as a close (e.g. 0.1 + 0.2 - 0.3).
+      if (Math.abs(currentPosition) <= 1e-9) currentPosition = 0;
+      if (Math.abs(accumulatedFunding) <= 1e-9) accumulatedFunding = 0;
     }
   }
 
@@ -300,17 +336,18 @@ export function processTradesFundingHistory(
  * Floating-point values (e.g. from mock trades) are treated as pre-computed USD fees.
  */
 export function parseFeeUsd(rawFee: number | undefined | null, usdValue = 0): number {
-  if (rawFee === undefined || rawFee === null || isNaN(rawFee) || rawFee <= 0) {
+  if (rawFee === undefined || rawFee === null || isNaN(rawFee)) {
     return 0;
   }
-  // Floating point values are already denominated in USD (e.g. mock trades in tests)
+  // Floating point values are already denominated in USD (e.g. mock trades in tests).
+  // Keep the sign: negative maker fees are rebates and must improve PnL.
   if (!Number.isInteger(rawFee)) {
     return rawFee;
   }
   if (!usdValue || isNaN(usdValue) || usdValue <= 0) {
     return 0;
   }
-  // In Lighter zk-rollup API, fee rates are represented in parts per million (1e6)
+  // In Lighter zk-rollup API, fee rates are represented in parts per million (1e6).
   return (rawFee / 1_000_000) * usdValue;
 }
 
@@ -739,8 +776,16 @@ export function parseTradeForView(
   }
 
   const rawFee = role === "MAKER" ? trade.maker_fee : trade.taker_fee;
+  const rawFeeValue = rawFee as unknown;
+  const numericFee =
+    rawFeeValue === null ||
+    rawFeeValue === undefined ||
+    (typeof rawFeeValue === "string" && rawFeeValue.trim() === "")
+      ? NaN
+      : Number(rawFeeValue);
+  const feeKnown = Number.isFinite(numericFee);
   const usdValue = parseFloat(trade.usd_amount) || 0;
-  const feeUsd = parseFeeUsd(rawFee, usdValue);
+  const feeUsd = feeKnown ? parseFeeUsd(numericFee, usdValue) : 0;
 
   const symbol = marketMap?.get(Number(trade.market_id)) || `#${trade.market_id}`;
   const timestampMs = normalizeTimestampMs(trade.timestamp);
@@ -785,6 +830,7 @@ export function parseTradeForView(
     usdValue,
     realizedPnl,
     feeUsd,
+    feeKnown,
     fundingUsd,
     txHash,
     txHashShort,

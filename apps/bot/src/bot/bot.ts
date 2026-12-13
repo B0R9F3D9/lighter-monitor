@@ -24,6 +24,9 @@ import {
   computeSpreadBasis,
   parseSpreadThresholdInput,
   isMuted as checkIsMuted,
+  computeAccountBalance,
+  parseFiniteNumber,
+  reconcileCachedBalance,
 } from "../lighter/math";
 import { MEMORY_PRICES, getMemoryPrice } from "../cache/memory";
 import {
@@ -61,6 +64,8 @@ import {
 } from "../db/queries";
 import {
   formatPositionsReport,
+  formatPositionsFooter,
+  formatPositionsSummary,
   formatSpreadHubView,
   getSpreadAlertKeyboard,
   formatTicksWord,
@@ -1642,7 +1647,15 @@ export function getBot(env: Env): Bot {
         userThreshold = await getUserThreshold(env.DB, ctx.from.id);
       }
       let totalUnPnl = 0;
-      let totalCollateral = 0;
+      let totalEquity = 0;
+      let totalMargin = 0;
+      let totalFreeCollateral = 0;
+      let totalAllocatedMargin = 0;
+      let freshCardsCount = 0;
+      let failedCardsCount = 0;
+      let cachedCardsCount = 0;
+      let renderedPositionsCount = 0;
+      let oldestCachedAt = 0;
       const cards: string[] = [];
 
       // РЕНДЕРИНГ: Свежие данные > Согласованная база D1 (никаких слепых memAcc из разных изолятов!)
@@ -1650,24 +1663,31 @@ export function getBot(env: Env): Bot {
         const key = `${item.network}:${item.account_index}`;
         const fresh = freshMap.get(key);
         const cached = cacheMap.get(key);
+        const hasUsableCached = Boolean(
+          cached &&
+          (cached.l1_address || (cached.positions_json && cached.positions_json !== "[]")),
+        );
         let card = "";
         let accPositions: PositionRiskAnalysis[] = [];
         let accCollateral = 0;
+        let accAllocatedMargin: number | undefined;
+        let accTotalAssetValue: number | null = null;
+        let accCachedUnrealizedPnl: number | null = null;
+        let isCachedCard = false;
+        let cardCachedAt = 0;
 
         if (fresh) {
+          freshCardsCount++;
           accPositions = fresh.positions
             .map(analyzePositionRisk)
             .filter(Boolean) as PositionRiskAnalysis[];
           accCollateral = parseFloat(fresh.collateral || "0");
-          card = formatPositionsReport(
-            item.network,
-            item.account_index,
-            item.alias,
-            accCollateral,
-            accPositions,
-            userThreshold,
-          );
-        } else if (cached && (cached.l1_address || cached.positions_json)) {
+          accAllocatedMargin = 0;
+          for (const pos of fresh.positions || []) {
+            accAllocatedMargin += parseFloat(String(pos.allocated_margin ?? "0")) || 0;
+          }
+          accTotalAssetValue = parseFiniteNumber(fresh.total_asset_value);
+        } else if (hasUsableCached) {
           let parsedPositions: any[] = [];
           if (cached.positions_json) {
             try {
@@ -1678,6 +1698,37 @@ export function getBot(env: Env): Bot {
             .map((p: any) => unpackPosition(p, item.network, MEMORY_PRICES))
             .filter(Boolean) as PositionRiskAnalysis[];
           accCollateral = parseFloat(String(cached.collateral || 0));
+          accTotalAssetValue = parseFiniteNumber(cached.total_asset_value);
+          // Balance must use the same snapshot as total_asset_value; the card
+          // itself still shows the freshest available UnPnL.
+          accCachedUnrealizedPnl = parsedPositions.reduce((sum: number, p: any) => {
+            if (Array.isArray(p)) return sum + (Number(p[7]) || 0);
+            return sum + (Number(p?.unrealized_pnl ?? p?.unrealizedPnl ?? 0) || 0);
+          }, 0);
+          // No open positions: explicit 0 prevents spot assets from being
+          // relabeled as "in margin" on a cached card.
+          if (accPositions.length === 0) accAllocatedMargin = 0;
+          isCachedCard = true;
+          cardCachedAt = Number(cached.last_updated_at) || 0;
+        } else {
+          if (filterIndex && !fresh && !cached) continue;
+          failedCardsCount++;
+          const netBadge =
+            CONFIG.NETWORKS[item.network]?.badge || `[${item.network.toUpperCase()}]`;
+          card = `Аккаунт #${item.account_index} ${netBadge}: данные временно недоступны.\n`;
+        }
+
+        if (fresh || hasUsableCached) {
+          const accUnrealizedPnl = accPositions.reduce((sum, pos) => sum + pos.unrealizedPnl, 0);
+          const snapshotBalance = computeAccountBalance({
+            collateral: accCollateral,
+            totalAssetValue: accTotalAssetValue,
+            allocatedMargin: accAllocatedMargin,
+            unrealizedPnl: accCachedUnrealizedPnl ?? accUnrealizedPnl,
+          });
+          const balance = isCachedCard
+            ? reconcileCachedBalance(snapshotBalance, accUnrealizedPnl)
+            : snapshotBalance;
 
           card = formatPositionsReport(
             item.network,
@@ -1686,22 +1737,38 @@ export function getBot(env: Env): Bot {
             accCollateral,
             accPositions,
             userThreshold,
+            balance,
           );
-        } else {
-          if (filterIndex && !fresh && !cached) continue;
-          const netBadge =
-            CONFIG.NETWORKS[item.network]?.badge || `[${item.network.toUpperCase()}]`;
-          card = `Аккаунт #${item.account_index} ${netBadge}: данные временно недоступны.\n`;
+
+          totalUnPnl += accUnrealizedPnl;
+          totalEquity += balance.equity;
+          totalMargin += balance.margin;
+          totalFreeCollateral += balance.freeCollateral;
+          totalAllocatedMargin += balance.allocatedMargin;
+          renderedPositionsCount += accPositions.length;
+
+          if (isCachedCard) {
+            cachedCardsCount++;
+            if (cardCachedAt > 0) {
+              oldestCachedAt =
+                oldestCachedAt === 0 ? cardCachedAt : Math.min(oldestCachedAt, cardCachedAt);
+              const cacheTime = new Date(cardCachedAt * 1000).toLocaleTimeString("ru-RU", {
+                timeZone: "UTC",
+                hour: "2-digit",
+                minute: "2-digit",
+                second: "2-digit",
+              });
+              card += `\n⚠️ <i>кэш от ${cacheTime} UTC</i>`;
+            } else {
+              card += `\n⚠️ <i>данные из кэша</i>`;
+            }
+          }
         }
 
         const trimmedCard = card.trim();
         if (!trimmedCard) continue;
 
         cards.push(trimmedCard);
-        totalCollateral += accCollateral;
-        for (const pos of accPositions) {
-          totalUnPnl += pos.unrealizedPnl;
-        }
       }
 
       const posKeyboard = getPositionsKeyboard(filterIndex, filterNetwork);
@@ -1710,44 +1777,25 @@ export function getBot(env: Env): Bot {
         const separator = "\n─────────────\n";
         let combinedReport = cards.join(separator);
 
-        const pnlSign = totalUnPnl >= 0 ? "📈 +" : "📉 -";
-        const totalPnlStr = `${pnlSign}$${Math.abs(totalUnPnl).toFixed(2)}`;
-        const summaryBlock = `${separator}📊 <b>ИТОГО:</b>\n• UnPnL: <b>${totalPnlStr}</b>\n• Маржа: <b>$${totalCollateral.toFixed(2)}</b>`;
-        combinedReport += summaryBlock;
-
-        const now = new Date();
-        const timeStr = now.toLocaleTimeString("ru-RU", {
-          timeZone: "UTC",
-          hour: "2-digit",
-          minute: "2-digit",
-          second: "2-digit",
+        const summaryBlock = formatPositionsSummary({
+          accountCount: freshCardsCount + cachedCardsCount,
+          positionCount: renderedPositionsCount,
+          equity: totalEquity,
+          margin: totalMargin,
+          freeCollateral: totalFreeCollateral,
+          allocatedMargin: totalAllocatedMargin,
+          unrealizedPnl: totalUnPnl,
         });
+        if (summaryBlock) combinedReport += `${separator}${summaryBlock}`;
 
-        let footerSuffix = "";
-        if (freshMap.size > 0) {
-          footerSuffix = `\n\n🕒 <i>Обновлено: ${timeStr} UTC</i>`;
-        } else {
-          // Берем самый свежий актуальный срез из D1
-          let latestCacheSec = 0;
-          for (const item of trackedList) {
-            const c = cacheMap.get(`${item.network}:${item.account_index}`);
-            const ts = c?.last_updated_at || 0;
-            if (ts > latestCacheSec) {
-              latestCacheSec = ts;
-            }
-          }
-          const cacheDate = new Date((latestCacheSec || nowSec) * 1000);
-          const cacheTimeStr = cacheDate.toLocaleTimeString("ru-RU", {
-            timeZone: "UTC",
-            hour: "2-digit",
-            minute: "2-digit",
-            second: "2-digit",
-          });
-          footerSuffix = `\n\n🕒 <i>Кэш от: ${cacheTimeStr} UTC</i>`;
-        }
-        if (isRateLimited) {
-          footerSuffix += `\n⚠️ <i>Биржа временно перегружена запросами. Показаны последние сохраненные данные.</i>`;
-        }
+        const footerSuffix = formatPositionsFooter({
+          freshCount: freshCardsCount,
+          cachedCount: cachedCardsCount,
+          failedCount: failedCardsCount,
+          oldestCachedAt,
+          nowSec,
+          isRateLimited,
+        });
 
         combinedReport += footerSuffix;
 
@@ -1762,7 +1810,8 @@ export function getBot(env: Env): Bot {
               currentChunk += piece;
             }
           }
-          currentChunk += `${summaryBlock}${footerSuffix}`;
+          if (summaryBlock) currentChunk += `${separator}${summaryBlock}`;
+          currentChunk += footerSuffix;
           await ctx.reply(currentChunk, { parse_mode: "HTML", reply_markup: posKeyboard });
           return;
         }

@@ -44,10 +44,11 @@ import {
   computeRangeSelection,
   exportHedgeReportToCsv,
   getParticipatingWeeksStats,
+  reconcileHedgeRows,
   matchHedgeTrades,
   sortWeeklyPointsStats,
 } from "./hedge";
-import { AuthExpiredError, parseLighterToken, syncDualAccounts } from "./sync";
+import { AuthExpiredError, parseLighterToken, syncDualAccounts, SYNC_SCHEMA_VERSION } from "./sync";
 import type {
   AccountMetaRecord,
   HedgePair,
@@ -188,6 +189,10 @@ export class HedgeController {
   private btnHedgeModeAggregated: HTMLButtonElement | null = null;
   private btnHedgeModeRaw: HTMLButtonElement | null = null;
   private hedgeCountNotice: HTMLElement | null = null;
+  private hedgeFilterWarning: HTMLElement | null = null;
+  private hedgeFilterHasOpenExposure = false;
+  private hedgePairRealizedDiff = 0;
+  private hedgePerpFeesUsd = 0;
 
   private hedgeTableBody: HTMLTableSectionElement | null = null;
   private checkAllHedge: HTMLInputElement | null = null;
@@ -390,6 +395,7 @@ export class HedgeController {
     ) as HTMLButtonElement | null;
     this.btnHedgeModeRaw = document.getElementById("btnHedgeModeRaw") as HTMLButtonElement | null;
     this.hedgeCountNotice = document.getElementById("hedgeCountNotice");
+    this.hedgeFilterWarning = document.getElementById("leadHedgeFilterWarning");
 
     this.hedgeTableBody = document.getElementById(
       "hedgeTableBody",
@@ -763,9 +769,23 @@ export class HedgeController {
       if (ts > 0) {
         const d = new Date(ts);
         const timeStr = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-        this.labelLastSyncedAt.textContent = `(${timeStr})`;
+        const isPartial =
+          this.rhAccountMeta?.syncState?.isHistoryPartial ||
+          this.coreAccountMeta?.syncState?.isHistoryPartial;
+        const schemaOutdated = [this.rhAccountMeta, this.coreAccountMeta].some(
+          (meta) =>
+            meta?.syncState &&
+            (meta.syncState.syncSchemaVersion ?? 0) < SYNC_SCHEMA_VERSION &&
+            (meta.syncState.hasFullHistory || meta.syncState.latestTradeId != null),
+        );
+        this.labelLastSyncedAt.textContent =
+          `(${timeStr})` + (isPartial ? " ⚠️ partial" : "") + (schemaOutdated ? " ⚠️ resync" : "");
         if (this.btnSyncNewData) {
-          this.btnSyncNewData.title = `Last sync: ${timeStr} · Fetch only new trades (~200ms)`;
+          this.btnSyncNewData.title = isPartial
+            ? "History is partial: a paging cap was hit. Run Full Resync to retry older data."
+            : schemaOutdated
+              ? "Local data format is outdated (fees/funding). Run Full Resync."
+              : `Last sync: ${timeStr} · Fetch only new trades (~200ms)`;
         }
       } else {
         this.labelLastSyncedAt.textContent = "";
@@ -1339,12 +1359,72 @@ export class HedgeController {
       },
     );
 
+    this.updateHedgeFilterDiagnostics();
     this.updateHedgeExecutiveSummary();
     this.updateHedgeMarketSummary();
     this.applyHedgeFilter();
     this.updateHedgeDateFilterUi();
     this.onHedgeSelectionChanged();
     this.renderWeeklyPointsAnalysis();
+  }
+
+  /**
+   * Detects an incomplete position lifecycle (date-filter cut or an open
+   * position at the end of the loaded history) and compares pair-spread PnL
+   * with the exchange's realized PnL on the same subset.
+   *
+   * Lighter's `ask_account_pnl`/`bid_account_pnl` are GROSS price PnL
+   * (verified against ETH fills: 1486.82 - 1461.048 = 25.772, exactly the
+   * reported `ask_account_pnl`), so fees must not be subtracted here.
+   */
+  private updateHedgeFilterDiagnostics(): void {
+    this.hedgeFilterHasOpenExposure = false;
+    this.hedgePairRealizedDiff = 0;
+
+    // Use the same rows that are rendered. Filtering each leg independently
+    // by t.timestampMs produced false warnings for hedges crossing UTC midnight.
+    const reconciliation = reconcileHedgeRows(this.hedgePairs, this.unhedgedTrades);
+    this.hedgeFilterHasOpenExposure = reconciliation.hasOpenExposure;
+    this.hedgePairRealizedDiff = reconciliation.diffUsd;
+    this.hedgePerpFeesUsd = reconciliation.perpFeesUsd;
+
+    this.updateHedgeFilterWarning();
+  }
+
+  private updateHedgeFilterWarning(): void {
+    const el = this.hedgeFilterWarning;
+    if (!el) return;
+
+    if (this.selectedHedgeRowIds.size > 0) {
+      el.classList.add("hidden");
+      el.textContent = "";
+      return;
+    }
+
+    const reasons: string[] = [];
+    if (this.hedgeFilterHasOpenExposure) {
+      reasons.push(this.activeHedgeDateFilter ? "Filter split cycle" : "Open position");
+    }
+    // Lighter's public fills expose gross realized PnL; some account tiers may
+    // report net-of-fees. Suppress the warning only if either interpretation
+    // reconciles with the pair PnL.
+    const fees = this.hedgePerpFeesUsd;
+    const feeAdjustedDiff = Math.abs(this.hedgePairRealizedDiff - fees);
+    if (Math.abs(this.hedgePairRealizedDiff) > 0.05 && feeAdjustedDiff > 0.05) {
+      reasons.push(`Pair PnL ≠ realized by $${Math.abs(this.hedgePairRealizedDiff).toFixed(2)}`);
+    }
+
+    if (reasons.length === 0) {
+      el.classList.add("hidden");
+      el.textContent = "";
+      return;
+    }
+
+    el.textContent = `⚠️ ${reasons.join(" · ")}`;
+    el.title = this.activeHedgeDateFilter
+      ? "The selected period contains only part of a position cycle (open leg or a mismatch with realized PnL). Switch to All Time for full PnL."
+      : "The loaded history contains an open position or pair PnL diverges from realized PnL. The total PnL may be incomplete.";
+    el.classList.remove("hidden");
   }
 
   private updateHedgeMarketSummary(): void {
@@ -2134,6 +2214,7 @@ export class HedgeController {
 
     if (this.selectedHedgeRowIds.size === 0) {
       updateHedgeSelectionMetrics(null, this.hedgeSelectionMetricElements);
+      this.updateHedgeFilterWarning();
       return;
     }
 
@@ -2150,6 +2231,9 @@ export class HedgeController {
 
     const selMetrics = calculateSelectedHedgeMetrics(selPairs, selUnhedged);
     updateHedgeSelectionMetrics(selMetrics, this.hedgeSelectionMetricElements);
+    // The warning describes the whole table; it would be stale under a
+    // selected-rows NET PNL.
+    this.hedgeFilterWarning?.classList.add("hidden");
   }
 
   private updateHeaderCheckboxState(): void {
