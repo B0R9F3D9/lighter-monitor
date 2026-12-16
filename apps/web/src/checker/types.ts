@@ -42,6 +42,9 @@ export interface AccountMetaRecord {
 }
 
 export interface LighterTrade {
+  /** Missing part of an order reconstructed in memory, never used for pagination. */
+  recoveredFills?: number;
+  recoveredFeeUsd?: number;
   trade_id: number;
   trade_id_str: string;
   tx_hash: string;
@@ -226,7 +229,7 @@ export interface HedgePair {
   totalFeesUsd: number; // rhFeeUsd + coreFeeUsd
   feesKnown?: boolean;
   totalFundingUsd?: number | null; // rhFundingUsd + coreFundingUsd
-  netPnlUsd: number; // pricePnlUsd + funding - totalFeesUsd
+  netPnlUsd: number; // realized PnL of both legs + funding - totalFeesUsd
   notionalUsd: number; // matchedSize * ((rhPrice + corePrice) / 2)
   pnlBps: number; // (netPnlUsd / notionalUsd) * 10000
   timeDeltaSec: number; // (coreTimestampMs - rhTimestampMs) / 1000

@@ -1,4 +1,5 @@
 /* oxlint-disable unicorn/prefer-add-event-listener */
+import { mergeTradeHistory, orderHistoryKey, type OrderHistory } from "./history";
 import type {
   AccountMetaRecord,
   DbFundingRecord,
@@ -126,13 +127,25 @@ export async function getAllAccountMetas(): Promise<AccountMetaRecord[]> {
  * Batch-upserts trades for an account using a SINGLE synchronous readwrite transaction.
  * Primary key formatting guarantees natural chronological ascending order in LevelDB B-tree.
  */
-export async function upsertTrades(accountKey: string, trades: LighterTrade[]): Promise<number> {
-  if (trades.length === 0) return 0;
+export async function upsertTrades(
+  accountKey: string,
+  trades: LighterTrade[],
+  orders?: OrderHistory[],
+): Promise<number> {
+  if (trades.length === 0 && !orders) return 0;
   const db = await getDb();
 
   return new Promise((resolve, reject) => {
     const tx = db.transaction("trades", "readwrite");
     const store = tx.objectStore("trades");
+
+    // Keep the order snapshot separate from the raw fill keys in the same
+    // transaction. Only replace it after a complete, validated paginated read.
+    if (orders) {
+      const prefix = `${accountKey}:orders:`;
+      store.delete(IDBKeyRange.bound(prefix, prefix + "\uffff"));
+      for (const order of orders) store.put({ uid: prefix + orderHistoryKey(order), order });
+    }
 
     for (let i = 0; i < trades.length; i++) {
       const t = trades[i];
@@ -154,6 +167,12 @@ export async function upsertTrades(accountKey: string, trades: LighterTrade[]): 
   });
 }
 
+export function fundingRecordKey(f: PositionFundingRecord): string {
+  const ts = String(normalizeTimestampMs(f.timestamp)).padStart(15, "0");
+  const suffix = f.funding_id == null ? "" : `:${f.funding_id}`;
+  return `${ts}:${f.market_id}${suffix}`;
+}
+
 /**
  * Batch-upserts hourly position funding history using a single synchronous transaction.
  */
@@ -171,9 +190,7 @@ export async function upsertFunding(
     for (let i = 0; i < records.length; i++) {
       const f = records[i];
       const tsMs = normalizeTimestampMs(f.timestamp);
-      const mId = String(f.market_id);
-      const fId = f.funding_id != null ? String(f.funding_id) : "";
-      const uid = `${accountKey}:${String(tsMs).padStart(15, "0")}:${mId}${fId ? `:${fId}` : ""}`;
+      const uid = `${accountKey}:${fundingRecordKey(f)}`;
 
       const record: DbFundingRecord = {
         ...f,
@@ -227,9 +244,11 @@ export async function upsertWithdrawals(
 
 /**
  * Fast primary-key range scan for all trades of an account.
- * Naturally sorted ascending by LevelDB B-tree; calls native C++ .reverse() for instant descending order.
+ * Summary records share the account prefix but have their own key namespace.
  */
-export async function getAccountTrades(accountKey: string): Promise<LighterTrade[]> {
+export async function getStoredHistory(
+  accountKey: string,
+): Promise<{ raw: LighterTrade[]; orders: OrderHistory[] }> {
   const db = await getDb();
   const range = IDBKeyRange.bound(`${accountKey}:`, `${accountKey}:\uffff`);
 
@@ -239,14 +258,25 @@ export async function getAccountTrades(accountKey: string): Promise<LighterTrade
     const req = store.getAll(range);
 
     req.onsuccess = () => {
-      const list = (req.result as DbTradeRecord[]) || [];
-      // Native reverse in ~1.5ms for 150k items
-      list.reverse();
-      resolve(list);
+      const raw: LighterTrade[] = [];
+      const orders: OrderHistory[] = [];
+      for (const row of req.result as (DbTradeRecord | { order: OrderHistory })[]) {
+        if ("order" in row) orders.push(row.order);
+        else raw.push(row);
+      }
+      resolve({ raw: raw.toReversed(), orders });
     };
 
     req.onerror = () => reject(req.error);
   });
+}
+
+export async function getAccountTrades(accountKey: string): Promise<LighterTrade[]> {
+  const { raw, orders } = await getStoredHistory(accountKey);
+  if (!orders.length) return raw;
+  return mergeTradeHistory(raw, orders, Number(orders[0].account_index)).trades.toSorted(
+    (a, b) => b.timestamp - a.timestamp,
+  );
 }
 
 /**

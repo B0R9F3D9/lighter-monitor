@@ -5,6 +5,7 @@ import {
   type DateRangePreset,
 } from "./date_filter";
 import { normalizeTimestampMs } from "./api";
+import { netPnl, tradingPnl } from "./pnl";
 import type {
   AccountAverageOiResult,
   AccountDailyStat,
@@ -109,7 +110,7 @@ export function aggregateTradesByOrder(trades: ParsedTradeView[]): ParsedTradeVi
     if (group.length === 1) {
       aggregated.push({
         ...group[0],
-        fillsCount: 1,
+        fillsCount: group[0].fillsCount ?? 1,
       });
       continue;
     }
@@ -154,6 +155,7 @@ export function aggregateTradesByOrder(trades: ParsedTradeView[]): ParsedTradeVi
 
     aggregated.push({
       raw: leadTrade.raw,
+      userAccountId: leadTrade.userAccountId,
       tradeId: combinedTradeId,
       timeFormatted: leadTrade.timeFormatted,
       timestampMs: leadTrade.timestampMs,
@@ -172,7 +174,7 @@ export function aggregateTradesByOrder(trades: ParsedTradeView[]): ParsedTradeVi
       fundingUsd: hasGroupFunding ? totalFundingUsd : null,
       txHash: leadTrade.txHash,
       txHashShort: leadTrade.txHashShort,
-      fillsCount: group.length,
+      fillsCount: group.reduce((n, t) => n + (t.fillsCount ?? 1), 0),
       tradeIdNum: leadTrade.tradeIdNum ?? (Number(leadTrade.tradeId) || 0),
       searchIndex:
         `${leadTrade.marketSymbol} ${leadTrade.side} ${leadTrade.role} ${combinedTradeId} ${leadTrade.txHash}`.toLowerCase(),
@@ -398,8 +400,8 @@ export function matchHedgeTrades(
             ? (rhFundingPro || 0) + (coreFundingPro || 0)
             : null;
 
-        // Net PnL in USD (positive = profit, negative = loss): Slippage + Funding - Fees
-        const netPnlUsd = pricePnlUsd + (totalFundingUsd ?? 0) - totalFeesUsd;
+        // The spread is an execution diagnostic. Only reductions realize price PnL.
+        const netPnlUsd = rhRealizedPro + coreRealizedPro + (totalFundingUsd ?? 0) - totalFeesUsd;
 
         const notionalUsd = matchedSize * ((rhItem.trade.price + bestCandidate.trade.price) / 2);
         const pnlBps = notionalUsd > 0 ? (netPnlUsd / notionalUsd) * 10000 : 0;
@@ -691,6 +693,7 @@ export function calculateHedgeMetrics(
     rhWithdrawals?: WithdrawalRecord[];
     coreWithdrawals?: WithdrawalRecord[];
   },
+  period?: ReturnType<typeof tradingPnl>,
 ): HedgeSummaryMetrics {
   let totalHedgedVolumeUsd = 0;
   let totalNetPnlUsd = 0;
@@ -711,7 +714,7 @@ export function calculateHedgeMetrics(
 
   for (const p of pairs) {
     totalHedgedVolumeUsd += p.notionalUsd;
-    totalNetPnlUsd += p.netPnlUsd;
+    totalNetPnlUsd += (p.rhRealizedPnlUsd ?? 0) + (p.coreRealizedPnlUsd ?? 0);
     totalPricePnlUsd += p.pricePnlUsd;
     totalFeesUsd += p.totalFeesUsd;
     if (p.feesKnown === false) hasUnknownFees = true;
@@ -819,10 +822,15 @@ export function calculateHedgeMetrics(
   const totalWithdrawalFeesUsd = rhTotalWithdrawalFeesUsd + coreTotalWithdrawalFeesUsd;
   const withdrawalsCount = rhWithdrawalsCount + coreWithdrawalsCount;
 
-  // Total Net PnL = Slippage (price delta PnL) + Unhedged realized PnL + Funding - Fees.
-  // Withdrawal fees are deliberately excluded: they are a cash-movement cost, not trading PnL.
-  const totalFundingComponent = hasAnyFunding && totalFundingUsd !== null ? totalFundingUsd : 0;
-  totalNetPnlUsd = totalPricePnlUsd + unhedgedRealizedPnlUsd + totalFundingComponent - totalFeesUsd;
+  // Calendar summaries use the original fills and settlement times, even
+  // when there are no display rows. Withdrawal fees stay separate.
+  if (period) {
+    ({ totalNetPnlUsd, totalFeesUsd, totalFundingUsd, rhTotalFundingUsd, coreTotalFundingUsd } =
+      period);
+    hasAnyFunding = totalFundingUsd != null;
+  } else {
+    totalNetPnlUsd += unhedgedRealizedPnlUsd + (totalFundingUsd ?? 0) - totalFeesUsd;
+  }
 
   const avgPnlBps = totalHedgedVolumeUsd > 0 ? (totalNetPnlUsd / totalHedgedVolumeUsd) * 10000 : 0;
 
@@ -882,7 +890,7 @@ export function calculateSelectedHedgeMetrics(
   let totalFeesUsd = 0;
   let hasUnknownFees = false;
   let totalFundingUsd: number | null = null;
-  let hasSelectedFunding = false;
+
   let totalMatchedSize = 0;
   let totalBuyProduct = 0;
   let totalSellProduct = 0;
@@ -892,13 +900,12 @@ export function calculateSelectedHedgeMetrics(
 
   for (const p of selectedPairs) {
     totalHedgedVolumeUsd += p.notionalUsd;
-    totalNetPnlUsd += p.netPnlUsd;
+    totalNetPnlUsd += (p.rhRealizedPnlUsd ?? 0) + (p.coreRealizedPnlUsd ?? 0);
     totalPricePnlUsd += p.pricePnlUsd;
     totalFeesUsd += p.totalFeesUsd;
     if (p.feesKnown === false) hasUnknownFees = true;
     if (p.totalFundingUsd !== null && p.totalFundingUsd !== undefined) {
       totalFundingUsd = (totalFundingUsd || 0) + p.totalFundingUsd;
-      hasSelectedFunding = true;
     }
     totalMatchedSize += p.matchedSize;
     totalBuyProduct += p.buyPrice * p.matchedSize;
@@ -919,15 +926,10 @@ export function calculateSelectedHedgeMetrics(
     if (u.feeKnown === false) hasUnknownFees = true;
     if (u.fundingUsd !== null && u.fundingUsd !== undefined) {
       totalFundingUsd = (totalFundingUsd || 0) + u.fundingUsd;
-      hasSelectedFunding = true;
     }
   }
 
-  // Total Net PnL = Slippage + Unhedged realized PnL + Funding - Fees
-  const selectedFundingComponent =
-    hasSelectedFunding && totalFundingUsd !== null ? totalFundingUsd : 0;
-  totalNetPnlUsd =
-    totalPricePnlUsd + unhedgedRealizedPnlUsd + selectedFundingComponent - totalFeesUsd;
+  totalNetPnlUsd += unhedgedRealizedPnlUsd + (totalFundingUsd ?? 0) - totalFeesUsd;
 
   const totalVolumeUsd = totalHedgedVolumeUsd + unhedgedVolumeUsd;
   const avgPnlBps = totalVolumeUsd > 0 ? (totalNetPnlUsd / totalVolumeUsd) * 10000 : 0;
@@ -1847,6 +1849,18 @@ export function calculateMarketHoldingDuration(
   return 0;
 }
 
+const emptyMarket = () => ({
+  volumeUsd: 0,
+  slippagePnlUsd: 0,
+  realized: 0,
+  unhedgedPnlUsd: 0,
+  fundingPnlUsd: 0,
+  feeUsd: 0,
+  pairsCount: 0,
+  unhedgedCount: 0,
+  totalTokenSize: 0,
+});
+
 /**
  * Groups hedge pairs and unhedged trades by token (market) for the active date period,
  * computing volume, transactions count, average holding duration, and average volume size.
@@ -1867,36 +1881,26 @@ export function calculateMarketSummaryStats(
   rhFundingHistory?: PositionFundingRecord[],
   coreFundingHistory?: PositionFundingRecord[],
 ): MarketSummaryStat[] {
-  const marketMap = new Map<
-    string,
-    {
-      volumeUsd: number;
-      slippagePnlUsd: number;
-      unhedgedPnlUsd: number;
-      fundingPnlUsd: number;
-      feeUsd: number;
-      pairsCount: number;
-      unhedgedCount: number;
-      totalTokenSize: number;
-    }
-  >();
-
-  for (const p of pairs) {
-    const sym = (p.marketSymbol || "UNKNOWN").toUpperCase();
+  const period = tradingPnl(
+    allRhTrades,
+    allCoreTrades,
+    rhFundingHistory,
+    coreFundingHistory,
+    dateFilter,
+  );
+  const marketMap = new Map<string, ReturnType<typeof emptyMarket>>();
+  function getMarket(sym: string) {
     let m = marketMap.get(sym);
     if (!m) {
-      m = {
-        volumeUsd: 0,
-        slippagePnlUsd: 0,
-        unhedgedPnlUsd: 0,
-        fundingPnlUsd: 0,
-        feeUsd: 0,
-        pairsCount: 0,
-        unhedgedCount: 0,
-        totalTokenSize: 0,
-      };
+      m = emptyMarket();
       marketMap.set(sym, m);
     }
+    return m;
+  }
+  for (const sym of period.markets.keys()) getMarket(sym);
+  for (const p of pairs) {
+    const m = getMarket((p.marketSymbol || "UNKNOWN").toUpperCase());
+    m.realized += (p.rhRealizedPnlUsd ?? 0) + (p.coreRealizedPnlUsd ?? 0);
     // Strictly Robinhood volume: matchedSize * rhPrice
     const rhPrice = p.rhPrice > 0 ? p.rhPrice : p.sellPrice || p.buyPrice || 0;
     m.volumeUsd += p.matchedSize * rhPrice;
@@ -1910,21 +1914,7 @@ export function calculateMarketSummaryStats(
   }
 
   for (const u of unhedged) {
-    const sym = (u.marketSymbol || "UNKNOWN").toUpperCase();
-    let m = marketMap.get(sym);
-    if (!m) {
-      m = {
-        volumeUsd: 0,
-        slippagePnlUsd: 0,
-        unhedgedPnlUsd: 0,
-        fundingPnlUsd: 0,
-        feeUsd: 0,
-        pairsCount: 0,
-        unhedgedCount: 0,
-        totalTokenSize: 0,
-      };
-      marketMap.set(sym, m);
-    }
+    const m = getMarket((u.marketSymbol || "UNKNOWN").toUpperCase());
     // Only count Robinhood trades for volume & transaction counts
     if (u.network === "RH") {
       m.volumeUsd += u.usdValue;
@@ -1988,17 +1978,22 @@ export function calculateMarketSummaryStats(
       avgHoldingDurationMs = rhHold > 0 ? rhHold : coreHold;
     }
 
-    const netPnlUsd = data.slippagePnlUsd + data.unhedgedPnlUsd + data.fundingPnlUsd - data.feeUsd;
+    const flows = period.markets.get(sym) ?? {
+      realized: data.realized + data.unhedgedPnlUsd,
+      funding: data.fundingPnlUsd,
+      fees: data.feeUsd,
+    };
+    const netPnlUsd = netPnl(flows);
 
     result.push({
       marketSymbol: sym,
       volumeUsd: data.volumeUsd,
       slippagePnlUsd: data.slippagePnlUsd,
       unhedgedPnlUsd: data.unhedgedPnlUsd,
-      fundingPnlUsd: data.fundingPnlUsd,
-      feeUsd: data.feeUsd,
+      fundingPnlUsd: flows.funding ?? 0,
+      feeUsd: flows.fees,
       netPnlUsd,
-      realizedPnlUsd: netPnlUsd,
+      realizedPnlUsd: flows.realized,
       transactionsCount,
       avgVolumeSizeUsd,
       avgHoldingDurationMs,
@@ -2204,6 +2199,7 @@ export interface ParticipatingWeeksParams {
   rhAccountIndices?: number[];
   coreAccountIndices?: number[];
   rhFundingHistory?: PositionFundingRecord[];
+  coreFundingHistory?: PositionFundingRecord[];
   rhWithdrawals?: WithdrawalRecord[];
   coreWithdrawals?: WithdrawalRecord[];
   nowMs?: number;
@@ -2226,35 +2222,19 @@ export function calculateWeekActivityStats(
   const weekCoreTrades = params.coreParsedTrades.filter(
     (t) => t.timestampMs >= startTimestampMs && t.timestampMs < endTimestampMs,
   );
-  const weekPairs = params.allHedgePairs.filter(
-    (p) => p.rhTimestampMs >= startTimestampMs && p.rhTimestampMs < endTimestampMs,
+  const { totalFeesUsd, totalNetPnlUsd, markets } = tradingPnl(
+    weekRhTrades,
+    weekCoreTrades,
+    params.rhFundingHistory,
+    params.coreFundingHistory,
+    weekPreset,
   );
-  const weekUnhedged = params.allUnhedgedTrades.filter(
-    (u) => u.timestampMs >= startTimestampMs && u.timestampMs < endTimestampMs,
+  if (!markets.size) return null;
+  const tradesCount = (weekRhTrades.length ? weekRhTrades : weekCoreTrades).reduce(
+    (n, t) => n + (t.fillsCount ?? 1),
+    0,
   );
-
-  const hasActivity =
-    weekRhTrades.length > 0 ||
-    weekPairs.length > 0 ||
-    weekUnhedged.length > 0 ||
-    weekCoreTrades.length > 0;
-
-  if (!hasActivity) {
-    return null;
-  }
-
-  const tradesCount =
-    weekRhTrades.length > 0 ? weekRhTrades.length : weekPairs.length + weekUnhedged.length;
-
-  let rhVolumeUsd = 0;
-  if (weekRhTrades.length > 0) {
-    for (const t of weekRhTrades) rhVolumeUsd += t.usdValue || 0;
-  } else {
-    for (const p of weekPairs) rhVolumeUsd += p.rhPrice * p.matchedSize || 0;
-    for (const u of weekUnhedged) {
-      if (u.network === "RH") rhVolumeUsd += u.usdValue || 0;
-    }
-  }
+  const rhVolumeUsd = weekRhTrades.reduce((n, t) => n + (t.usdValue || 0), 0);
 
   const oiRes = calculateAccountAverageOi(
     params.rhParsedTrades,
@@ -2268,30 +2248,6 @@ export function calculateWeekActivityStats(
   );
   const rhAvgOiUsd = oiRes.avgOiUsd ?? 0;
 
-  const weekRhWithdrawals = (params.rhWithdrawals || []).filter(
-    (w) => w.timestampMs >= startTimestampMs && w.timestampMs < endTimestampMs,
-  );
-  const weekCoreWithdrawals = (params.coreWithdrawals || []).filter(
-    (w) => w.timestampMs >= startTimestampMs && w.timestampMs < endTimestampMs,
-  );
-
-  const hedgeMetrics = calculateHedgeMetrics(
-    weekPairs,
-    weekUnhedged,
-    params.rhAccountIndex,
-    params.coreAccountIndex,
-    weekRhTrades.length,
-    weekCoreTrades.length,
-    params.rhAccountIndices,
-    params.coreAccountIndices,
-    {
-      rhWithdrawals: weekRhWithdrawals,
-      coreWithdrawals: weekCoreWithdrawals,
-    },
-  );
-
-  const totalNetPnlUsd = hedgeMetrics.totalNetPnlUsd;
-  const totalFeesUsd = hedgeMetrics.totalFeesUsd;
   const points = params.pointsByWeek?.[weekPreset.weekNumber] ?? null;
 
   const analysis = calculateWeeklyPointsAnalysis(

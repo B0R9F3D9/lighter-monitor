@@ -52,6 +52,7 @@ import {
   getRobinhoodPromoWeeks,
   isTradeInDateRange,
 } from "../src/checker/date_filter";
+import { periodTrades, tradingPnl } from "../src/checker/pnl";
 import type {
   HedgePair,
   LighterTrade,
@@ -134,6 +135,8 @@ const makeMockHedgePair = (
   sellPrice: 200,
   priceDelta: pricePnlUsd / 50,
   pricePnlUsd,
+  rhRealizedPnlUsd: pricePnlUsd,
+  coreRealizedPnlUsd: 0,
   totalFeesUsd,
   totalFundingUsd: rhFundingUsd + coreFundingUsd,
   netPnlUsd: pricePnlUsd + (rhFundingUsd + coreFundingUsd) - totalFeesUsd,
@@ -221,19 +224,19 @@ describe("Hedge Matching Engine", () => {
     expect(pair.priceDelta).toBeCloseTo(-0.2, 5); // 219.8 - 220.0 = -0.2
     expect(pair.pricePnlUsd).toBeCloseTo(-2.0, 5); // -0.2 * 10 = -2.0
     expect(pair.totalFeesUsd).toBeCloseTo(0.8, 5); // 0.5 + 0.3
-    expect(pair.netPnlUsd).toBeCloseTo(-2.8, 5); // -2.0 - 0.8 = -2.8
+    expect(pair.netPnlUsd).toBeCloseTo(-0.8, 5); // opening fees only
     expect(pair.timeDeltaSec).toBeCloseTo(0.5, 2);
     expect(pair.status).toBe("HEDGED");
 
     // Metrics verification
     expect(result.metrics.totalPairs).toBe(1);
-    expect(result.metrics.totalNetPnlUsd).toBeCloseTo(-2.8, 5);
+    expect(result.metrics.totalNetPnlUsd).toBeCloseTo(-0.8, 5);
     expect(result.metrics.totalPricePnlUsd).toBeCloseTo(-2.0, 5);
     expect(result.metrics.totalFeesUsd).toBeCloseTo(0.8, 5);
     expect(result.metrics.totalUnhedgedTrades).toBe(0);
   });
 
-  it("handles RH SELL matched against Core BUY correctly with positive PnL", () => {
+  it("handles RH SELL matched against Core BUY with positive spread and no realized PnL", () => {
     const rhTrade = mockTrade({
       tradeId: "rh-102",
       side: "SELL",
@@ -262,8 +265,8 @@ describe("Hedge Matching Engine", () => {
     expect(pair.sellPrice).toBe(220.5); // RH sold
     expect(pair.priceDelta).toBeCloseTo(0.5, 5);
     expect(pair.pricePnlUsd).toBeCloseTo(2.5, 5); // (220.5 - 220.0) * 5 = +2.5
-    expect(pair.netPnlUsd).toBeCloseTo(2.5, 5);
-    expect(pair.pnlBps).toBeGreaterThan(0); // positive bps for profit
+    expect(pair.netPnlUsd).toBe(0);
+    expect(pair.pnlBps).toBe(0);
   });
 
   it("handles sub-millisecond tie-breaker sorting via transaction_time and trade_id", () => {
@@ -568,12 +571,9 @@ describe("Hedge Matching Engine", () => {
     // Price PnL: sell (241.95) - buy (242.20) = -0.25 * 10 = -2.50 USD
     expect(p.pricePnlUsd).toBeCloseTo(-2.5, 4);
 
-    // Net PnL: -2.50 - 0.29064 = -2.79064 USD (NOT -31.56 USD!)
-    expect(p.netPnlUsd).toBeCloseTo(-2.79064, 4);
-
-    // Hedge PnL (bps): notional = 10 * 242.075 = 2420.75 USD
-    // pnlBps: (-2.79064 / 2420.75) * 10000 = -11.53 bps (NOT -130.36 bps!)
-    expect(p.pnlBps).toBeCloseTo(-11.53, 1);
+    // No closing fill, so only the fee has been realized.
+    expect(p.netPnlUsd).toBeCloseTo(-0.29064, 4);
+    expect(p.pnlBps).toBeCloseTo(-1.2, 2);
   });
 
   it("aggregates concurrent orderbook fills with exact VWAP pricing", () => {
@@ -749,7 +749,7 @@ describe("Hedge Matching Engine", () => {
     expect(selectedAll.isSingleMarket).toBe(true);
     expect(selectedAll.marketSymbol).toBe("AAPL");
 
-    // Case 3: User selects opening 3 trades only
+    // Case 3: User selects the first 3 trades only
     const selectedOpen = calculateSelectedHedgeMetrics(pairs.slice(0, 3), []);
     expect(selectedOpen.selectedCount).toBe(3);
     expect(selectedOpen.totalVolumeUsd).toBe(30000);
@@ -1474,8 +1474,8 @@ describe("Hedge Matching Engine", () => {
       const w1Metrics = calculateHedgeMetrics(w1Pairs, w1Unhedged, 31704, 749329, 1, 1);
       expect(w1Metrics.totalPairs).toBe(1);
       expect(w1Metrics.totalHedgedVolumeUsd).toBe(2005);
-      // Sell 201 - Buy 200 = +1 * 10 = +10 price PnL - 2 fees = +8 net PnL
-      expect(w1Metrics.totalNetPnlUsd).toBe(8);
+      expect(w1Metrics.totalPricePnlUsd).toBe(10);
+      expect(w1Metrics.totalNetPnlUsd).toBe(-2);
 
       // Now filter by Week 8 (the active week as of Oct 2026)
       const week8Preset = findPresetById("week-8");
@@ -3267,6 +3267,7 @@ describe("Hedge Matching Engine", () => {
         priceDelta: 10,
         pricePnlUsd: 20,
         totalFeesUsd: 3,
+        rhRealizedPnlUsd: 20,
         netPnlUsd: 17,
         notionalUsd: 6010,
         pnlBps: 28.28,
@@ -3482,6 +3483,7 @@ describe("Hedge Matching Engine", () => {
         priceDelta: 10,
         pricePnlUsd: 10, // +$10 slippage
         totalFeesUsd: 3, // -$3 fees
+        coreRealizedPnlUsd: 10,
         netPnlUsd: 7, // without withdrawals: $7
         notionalUsd: 3005,
         pnlBps: 23.29,
@@ -4916,3 +4918,125 @@ function setupMockHedgeDocument() {
     (globalThis as any).document = originalDoc;
   };
 }
+
+describe("Exchange realized PnL and settlement periods", () => {
+  const w = getRobinhoodPromoWeeks()[9];
+  const end = w.endTimestampMs!;
+  const start = w.startTimestampMs!;
+  const rh = [
+    mockTrade({
+      tradeId: "1",
+      userAccountId: 1,
+      side: "BUY",
+      price: 100,
+      size: 1,
+      feeUsd: 0,
+      timestampMs: start,
+    }),
+    mockTrade({
+      tradeId: "2",
+      userAccountId: 1,
+      side: "SELL",
+      price: 200,
+      size: 1,
+      feeUsd: 0,
+      realizedPnl: 100,
+      timestampMs: end - 300000,
+    }),
+  ];
+  const core = [
+    mockTrade({ tradeId: "3", side: "SELL", price: 102, size: 1, feeUsd: 0, timestampMs: start }),
+    mockTrade({
+      tradeId: "4",
+      side: "BUY",
+      price: 200,
+      size: 1,
+      feeUsd: 0,
+      realizedPnl: -98,
+      timestampMs: end + 310000,
+    }),
+  ];
+
+  it("does not count the opening spread again when closing legs miss the match window", () => {
+    for (const seconds of [600, 620])
+      for (const aggregate of [true, false]) {
+        const { pairs, unhedged, metrics } = matchHedgeTrades(rh, core, 1, 2, seconds, aggregate);
+        expect(metrics.totalPricePnlUsd).toBe(2);
+        expect(metrics.totalNetPnlUsd).toBe(2);
+        expect(calculateSelectedHedgeMetrics(pairs, unhedged).totalNetPnlUsd).toBe(2);
+        expect(calculateMarketSummaryStats(pairs, unhedged, rh, core)[0].netPnlUsd).toBe(2);
+      }
+  });
+
+  it("books fills on their own side of midnight and funding in its settlement week", () => {
+    const result = matchHedgeTrades(rh, core, 1, 2, 620);
+    const params = {
+      allHedgePairs: result.pairs,
+      allUnhedgedTrades: result.unhedged,
+      rhParsedTrades: rh,
+      coreParsedTrades: core,
+      rhAccountIndex: 1,
+      coreAccountIndex: 2,
+      rhFundingHistory: [{ timestamp: start / 1000, market_id: 1, change: -3 }],
+      coreFundingHistory: [{ timestamp: end, market_id: 1, change: 1 }],
+      pointsByWeek: { 10: 2 },
+    };
+    const first = calculateWeekActivityStats(w, params)!;
+    expect(first.totalNetPnlUsd).toBe(97);
+    expect(first.analysis.costPerPoint).toBe(48.5);
+    expect(calculateWeekActivityStats(getRobinhoodPromoWeeks()[10], params)?.totalNetPnlUsd).toBe(
+      -97,
+    );
+    expect(
+      tradingPnl(rh, core, params.rhFundingHistory, params.coreFundingHistory, w).totalNetPnlUsd,
+    ).toBe(97);
+  });
+
+  it("includes open-position funding and weeks with no trades without counting it again at close", () => {
+    const fills = [
+      mockTrade({ timestampMs: start - 1000, feeUsd: 1, marketId: 0, marketSymbol: "ETH" }),
+      mockTrade({
+        timestampMs: end,
+        side: "SELL",
+        marketId: 0,
+        marketSymbol: "ETH",
+        realizedPnl: 9,
+        feeUsd: 2,
+      }),
+    ];
+    const funding = [{ timestamp: start, market_id: 0, change: -5 }];
+    const params = {
+      allHedgePairs: [],
+      allUnhedgedTrades: [],
+      rhParsedTrades: fills,
+      coreParsedTrades: [],
+      rhAccountIndex: 1,
+      coreAccountIndex: null,
+      rhFundingHistory: funding,
+    };
+    expect(calculateWeekActivityStats(w, params)?.totalNetPnlUsd).toBe(-5);
+    expect(
+      calculateMarketSummaryStats([], [], fills, [], w, end, "volumeUsd", "desc", funding)[0],
+    ).toMatchObject({ marketSymbol: "ETH", netPnlUsd: -5, volumeUsd: 0 });
+    expect(calculateWeekActivityStats(getRobinhoodPromoWeeks()[10], params)?.totalNetPnlUsd).toBe(
+      7,
+    );
+    const open = periodTrades(fills, funding, { endTimestampMs: end });
+    expect(matchHedgeTrades(open, []).metrics.totalNetPnlUsd).toBe(-6);
+    expect(tradingPnl(fills, [], funding).totalNetPnlUsd).toBe(1);
+  });
+
+  it("keeps the user account on a VWAP row and splits an order on a date boundary", () => {
+    const t = mockTrade({
+      userAccountId: 7,
+      raw: { bid_id: 17 } as LighterTrade,
+      timestampMs: end - 1,
+      feeUsd: 1,
+      realizedPnl: 15,
+    });
+    const rows = [t, { ...t, tradeId: "2", timestampMs: end, realizedPnl: 4 }];
+    expect(aggregateTradesByOrder(rows)[0].userAccountId).toBe(7);
+    expect(periodTrades(rows, [], w)).toHaveLength(1);
+    expect(tradingPnl(rows, [], [], [], w).totalNetPnlUsd).toBe(14);
+  });
+});

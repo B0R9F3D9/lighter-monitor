@@ -1,9 +1,7 @@
 import {
   downloadTextFile,
   getStaticMarketMap,
-  normalizeTimestampMs,
   parseTradeForView,
-  processTradesFundingHistory,
   sortParsedTradesChronologicalDesc,
   sortTradesChronologicalDesc,
 } from "./api";
@@ -17,6 +15,7 @@ import {
 } from "./date_filter";
 import {
   clearAllData,
+  fundingRecordKey,
   getAccountFunding,
   getAccountMeta,
   getAccountTrades,
@@ -44,10 +43,10 @@ import {
   computeRangeSelection,
   exportHedgeReportToCsv,
   getParticipatingWeeksStats,
-  reconcileHedgeRows,
   matchHedgeTrades,
   sortWeeklyPointsStats,
 } from "./hedge";
+import { accountPnl, periodTrades, tradingPnl } from "./pnl";
 import { AuthExpiredError, parseLighterToken, syncDualAccounts, SYNC_SCHEMA_VERSION } from "./sync";
 import type {
   AccountMetaRecord,
@@ -69,6 +68,13 @@ const STORAGE_KEY_RH_TOKEN = "lighter_ro_token_rh";
 const STORAGE_KEY_CORE_TOKEN = "lighter_ro_token_core";
 const STORAGE_KEY_ACTIVE_RH_KEY = "lighter_active_rh_key";
 const STORAGE_KEY_ACTIVE_CORE_KEY = "lighter_active_core_key";
+
+// Pages may overlap at a settlement boundary. Match IndexedDB's last-write-wins rule.
+function mergeFunding(current: PositionFundingRecord[], incoming: PositionFundingRecord[]) {
+  const updates = new Map<string, PositionFundingRecord>();
+  for (const f of incoming) updates.set(fundingRecordKey(f), f);
+  return [...updates.values(), ...current.filter((f) => !updates.has(fundingRecordKey(f)))];
+}
 
 export class HedgeController {
   // In-Memory dataset (Loaded once from IDB, updated in O(K) on delta sync)
@@ -109,6 +115,7 @@ export class HedgeController {
   private syncAbortController: AbortController | null = null;
 
   // Sync Control Bar Elements
+  private syncControlBar: HTMLElement | null = null;
   private labelLastSyncedAt: HTMLElement | null = null;
   private btnSyncNewData: HTMLButtonElement | null = null;
   private labelSyncButtonText: HTMLElement | null = null;
@@ -189,10 +196,6 @@ export class HedgeController {
   private btnHedgeModeAggregated: HTMLButtonElement | null = null;
   private btnHedgeModeRaw: HTMLButtonElement | null = null;
   private hedgeCountNotice: HTMLElement | null = null;
-  private hedgeFilterWarning: HTMLElement | null = null;
-  private hedgeFilterHasOpenExposure = false;
-  private hedgePairRealizedDiff = 0;
-  private hedgePerpFeesUsd = 0;
 
   private hedgeTableBody: HTMLTableSectionElement | null = null;
   private checkAllHedge: HTMLInputElement | null = null;
@@ -281,6 +284,7 @@ export class HedgeController {
     this.cardOverlays = Array.from(document.querySelectorAll<HTMLElement>(".sync-card-overlay"));
 
     // Sync Control Bar
+    this.syncControlBar = document.getElementById("syncControlBar");
     this.labelLastSyncedAt = document.getElementById("labelLastSyncedAt");
     this.btnSyncNewData = document.getElementById("btnSyncNewData") as HTMLButtonElement | null;
     this.labelSyncButtonText = document.getElementById("labelSyncButtonText");
@@ -395,7 +399,6 @@ export class HedgeController {
     ) as HTMLButtonElement | null;
     this.btnHedgeModeRaw = document.getElementById("btnHedgeModeRaw") as HTMLButtonElement | null;
     this.hedgeCountNotice = document.getElementById("hedgeCountNotice");
-    this.hedgeFilterWarning = document.getElementById("leadHedgeFilterWarning");
 
     this.hedgeTableBody = document.getElementById(
       "hedgeTableBody",
@@ -641,10 +644,12 @@ export class HedgeController {
 
   public openFullResyncModal(): void {
     this.modalConfirmFullResync?.classList.remove("hidden");
+    this.btnCancelFullResync?.focus();
   }
 
   public closeFullResyncModal(): void {
     this.modalConfirmFullResync?.classList.add("hidden");
+    this.btnFullResync?.focus();
   }
 
   public openPurgeModal(): void {
@@ -756,43 +761,54 @@ export class HedgeController {
       }
       this.coreAccountMeta = meta;
     }
-
-    this.updateSlotStatusBadges();
   }
 
-  private updateSlotStatusBadges(): void {
-    if (this.labelLastSyncedAt) {
-      const ts = Math.max(
-        this.rhAccountMeta?.lastSyncedAt || 0,
-        this.coreAccountMeta?.lastSyncedAt || 0,
-      );
-      if (ts > 0) {
-        const d = new Date(ts);
-        const timeStr = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-        const isPartial =
-          this.rhAccountMeta?.syncState?.isHistoryPartial ||
-          this.coreAccountMeta?.syncState?.isHistoryPartial;
-        const schemaOutdated = [this.rhAccountMeta, this.coreAccountMeta].some(
-          (meta) =>
-            meta?.syncState &&
-            (meta.syncState.syncSchemaVersion ?? 0) < SYNC_SCHEMA_VERSION &&
-            (meta.syncState.hasFullHistory || meta.syncState.latestTradeId != null),
-        );
-        this.labelLastSyncedAt.textContent =
-          `(${timeStr})` + (isPartial ? " ⚠️ partial" : "") + (schemaOutdated ? " ⚠️ resync" : "");
-        if (this.btnSyncNewData) {
-          this.btnSyncNewData.title = isPartial
-            ? "History is partial: a paging cap was hit. Run Full Resync to retry older data."
-            : schemaOutdated
-              ? "Local data format is outdated (fees/funding). Run Full Resync."
-              : `Last sync: ${timeStr} · Fetch only new trades (~200ms)`;
-        }
-      } else {
-        this.labelLastSyncedAt.textContent = "";
-        if (this.btnSyncNewData) {
-          this.btnSyncNewData.title = "Fetch only new trades and funding (~200ms)";
-        }
+  private updateSyncStatus(
+    message: string,
+    status: "idle" | "busy" | "cancelled" | "error" | "resync" | "partial" = "idle",
+  ): void {
+    const accounts = [this.rhAccountMeta, this.coreAccountMeta];
+    if (status !== "busy") {
+      const ts = Math.max(...accounts.map((meta) => meta?.lastSyncedAt ?? 0));
+      const time = ts
+        ? new Date(ts).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+        : "";
+      if (this.labelLastSyncedAt) this.labelLastSyncedAt.textContent = time ? `(${time})` : "";
+      if (this.btnSyncNewData) {
+        this.btnSyncNewData.title = time
+          ? `Last synced at ${time}. Check for new activity.`
+          : "Check for new trades, funding and withdrawals";
       }
+    }
+
+    // Keep progress, cancellations and errors visible even when the cache needs a resync.
+    if (status === "idle") {
+      const states = accounts.map((meta) => meta?.syncState);
+      if (
+        states.some((s) => s?.isFullHistoryPartial || (s?.isHistoryPartial && !s.isDeltaPartial))
+      ) {
+        status = "resync";
+        message = "History incomplete. Resync to retry.";
+      } else if (
+        states.some(
+          (s) =>
+            s &&
+            (s.hasFullHistory || s.latestTradeId != null) &&
+            (s.syncSchemaVersion ?? 0) < SYNC_SCHEMA_VERSION,
+        )
+      ) {
+        status = "resync";
+        message = "Resync once to update your saved history.";
+      } else if (states.some((s) => s?.isDeltaPartial)) {
+        status = "partial";
+        message = "Update incomplete. Try Sync again.";
+      }
+    }
+
+    if (this.syncControlBar) this.syncControlBar.dataset.status = status;
+    if (this.syncStatusMessage) {
+      this.syncStatusMessage.textContent = message;
+      this.syncStatusMessage.setAttribute("aria-busy", String(status === "busy"));
     }
   }
 
@@ -843,7 +859,7 @@ export class HedgeController {
       this.coreAccountIndices = [];
     }
 
-    this.updateSlotStatusBadges();
+    if (!this.isSyncing) this.updateSyncStatus("Ready to analyze or sync data.");
     this.recalculateAndRenderHedge();
   }
 
@@ -903,7 +919,6 @@ export class HedgeController {
         this.coreAccountMeta = meta;
       }
 
-      this.updateSlotStatusBadges();
       this.closeCredentialsDrawer();
       await this.loadCachedDataFromDb();
       await this.runSync(false);
@@ -935,8 +950,9 @@ export class HedgeController {
     if (this.inputCoreToken) this.inputCoreToken.value = "";
     this.updateLiveTokenPreview("rh");
     this.updateLiveTokenPreview("core");
-    this.updateSlotStatusBadges();
 
+    this.rhParsedTrades = [];
+    this.coreParsedTrades = [];
     this.allHedgePairs = [];
     this.allUnhedgedTrades = [];
     this.hedgePairs = [];
@@ -952,9 +968,7 @@ export class HedgeController {
     this.applyHedgeFilter();
     this.renderWeeklyPointsAnalysis();
 
-    if (this.syncStatusMessage) {
-      this.syncStatusMessage.textContent = "Database cleared. Please enter new Read-Only tokens.";
-    }
+    this.updateSyncStatus("Database cleared. Please enter new Read-Only tokens.");
   }
 
   public async handleClearStoredCredentials(): Promise<void> {
@@ -967,7 +981,7 @@ export class HedgeController {
       this.syncAbortController = null;
     }
     this.isSyncing = false;
-    this.updateSyncUiState(false, "Sync cancelled by user.");
+    this.updateSyncUiState("cancelled", "Sync cancelled.");
   }
 
   /**
@@ -988,8 +1002,8 @@ export class HedgeController {
 
     if (!silent) {
       this.updateSyncUiState(
-        true,
-        forceFull ? "Starting Resync..." : "Syncing new data (~200ms)...",
+        "busy",
+        forceFull ? "Resyncing history..." : "Checking for updates...",
       );
     }
 
@@ -1055,8 +1069,14 @@ export class HedgeController {
         this.syncStatusMessage.textContent = "Calculating hedge matches...";
       }
 
-      // Fast In-Memory Delta Merge in O(K) without re-reading IDB!
-      if (!forceFull) {
+      // New raw fills may replace part of an order recovered during a previous sync.
+      const reloadHistory =
+        forceFull ||
+        rhResult?.isFullSync ||
+        coreResult?.isFullSync ||
+        (rhResult?.newTrades.length && this.rhRawTrades.some((t) => t.recoveredFills)) ||
+        (coreResult?.newTrades.length && this.coreRawTrades.some((t) => t.recoveredFills));
+      if (!reloadHistory) {
         if (rhResult && rhResult.newTrades.length > 0) {
           const seen = new Set(rhResult.newTrades.map((t) => t.trade_id));
           this.rhRawTrades = [
@@ -1065,11 +1085,7 @@ export class HedgeController {
           ];
         }
         if (rhResult && rhResult.newFunding.length > 0) {
-          const seen = new Set(rhResult.newFunding.map((f) => `${f.timestamp}_${f.market_id}`));
-          this.rhFunding = [
-            ...rhResult.newFunding,
-            ...this.rhFunding.filter((f) => !seen.has(`${f.timestamp}_${f.market_id}`)),
-          ];
+          this.rhFunding = mergeFunding(this.rhFunding, rhResult.newFunding);
         }
         if (rhResult && rhResult.newWithdrawals.length > 0) {
           const seen = new Set(rhResult.newWithdrawals.map((w) => w.id));
@@ -1087,11 +1103,7 @@ export class HedgeController {
           ];
         }
         if (coreResult && coreResult.newFunding.length > 0) {
-          const seen = new Set(coreResult.newFunding.map((f) => `${f.timestamp}_${f.market_id}`));
-          this.coreFunding = [
-            ...coreResult.newFunding,
-            ...this.coreFunding.filter((f) => !seen.has(`${f.timestamp}_${f.market_id}`)),
-          ];
+          this.coreFunding = mergeFunding(this.coreFunding, coreResult.newFunding);
         }
         if (coreResult && coreResult.newWithdrawals.length > 0) {
           const seen = new Set(coreResult.newWithdrawals.map((w) => w.id));
@@ -1100,49 +1112,56 @@ export class HedgeController {
             ...this.coreWithdrawals.filter((w) => !seen.has(w.id)),
           ];
         }
+
+        // Re-read updated metadata
+        if (this.activeRhAccountKey) {
+          this.rhAccountMeta = await getAccountMeta(this.activeRhAccountKey);
+        }
+        if (this.activeCoreAccountKey) {
+          this.coreAccountMeta = await getAccountMeta(this.activeCoreAccountKey);
+        }
+
+        this.rhAccountIndex = this.rhAccountMeta?.accountIndex ?? null;
+        this.rhAccountIndices = this.rhAccountIndex != null ? [this.rhAccountIndex] : [];
+        this.coreAccountIndex = this.coreAccountMeta?.accountIndex ?? null;
+        this.coreAccountIndices = this.coreAccountIndex != null ? [this.coreAccountIndex] : [];
+
+        // Recalculate hedge analytics directly in memory (~15-30ms)
+        this.recalculateAndRenderHedge();
       } else {
-        // Full Resync: re-read everything fresh from IDB
         await this.loadCachedDataFromDb();
       }
 
-      // Re-read updated metadata
-      if (this.activeRhAccountKey) {
-        this.rhAccountMeta = await getAccountMeta(this.activeRhAccountKey);
-      }
-      if (this.activeCoreAccountKey) {
-        this.coreAccountMeta = await getAccountMeta(this.activeCoreAccountKey);
-      }
-
-      this.rhAccountIndex = this.rhAccountMeta?.accountIndex ?? null;
-      this.rhAccountIndices = this.rhAccountIndex != null ? [this.rhAccountIndex] : [];
-      this.coreAccountIndex = this.coreAccountMeta?.accountIndex ?? null;
-      this.coreAccountIndices = this.coreAccountIndex != null ? [this.coreAccountIndex] : [];
-
-      this.updateSlotStatusBadges();
-
-      // Recalculate hedge analytics directly in memory (~15-30ms)
-      this.recalculateAndRenderHedge();
-
       const elapsedSec = ((Date.now() - startTime) / 1000).toFixed(1);
-      const totalNewTrades =
-        (rhResult?.newTrades.length || 0) + (coreResult?.newTrades.length || 0);
-
-      this.updateSyncUiState(
-        false,
-        totalNewTrades > 0
-          ? `Synced +${totalNewTrades} new trades in ${elapsedSec}s.`
-          : `All data is up to date (${elapsedSec}s).`,
-      );
+      if (signal.aborted) {
+        this.updateSyncUiState("cancelled", "Sync cancelled.");
+      } else if (errors.length) {
+        const failed = rhResult ? "Core sync" : coreResult ? "RH sync" : "Sync";
+        const action = errors.some((e) => e instanceof AuthExpiredError)
+          ? "Update your read-only token in Credentials."
+          : "Try again.";
+        this.updateSyncUiState("error", `${failed} failed. ${action}`);
+      } else if (rhResult?.isFullSync || coreResult?.isFullSync) {
+        this.updateSyncUiState("idle", `History updated in ${elapsedSec}s.`);
+      } else {
+        const count = (rhResult?.newTrades.length ?? 0) + (coreResult?.newTrades.length ?? 0);
+        this.updateSyncUiState(
+          "idle",
+          count > 0
+            ? `Synced ${count.toLocaleString()} new ${count === 1 ? "trade" : "trades"} in ${elapsedSec}s.`
+            : `All data is up to date (${elapsedSec}s).`,
+        );
+      }
     } catch (err: any) {
       if (err.name === "AbortError" || signal.aborted) {
-        this.updateSyncUiState(false, "Sync cancelled.");
+        this.updateSyncUiState("cancelled", "Sync cancelled.");
       } else if (err instanceof AuthExpiredError) {
         alert(err.message);
         this.openCredentialsDrawer();
-        this.updateSyncUiState(false, err.message);
+        this.updateSyncUiState("error", err.message);
       } else {
         console.error("[LighterSync] Sync failed:", err);
-        this.updateSyncUiState(false, `Sync error: ${err.message || String(err)}`);
+        this.updateSyncUiState("error", `Sync error: ${err.message || String(err)}`);
       }
     } finally {
       this.isSyncing = false;
@@ -1160,8 +1179,13 @@ export class HedgeController {
     }
   }
 
-  private updateSyncUiState(syncing: boolean, message: string): void {
-    if (this.syncStatusMessage) this.syncStatusMessage.textContent = message;
+  private updateSyncUiState(
+    status: "idle" | "busy" | "cancelled" | "error",
+    message: string,
+  ): void {
+    const syncing = status === "busy";
+    this.updateSyncStatus(message, status);
+    if (this.btnFullResync) this.btnFullResync.disabled = syncing;
 
     if (this.syncIconSpin) {
       if (syncing) this.syncIconSpin.classList.add("animate-spin");
@@ -1215,7 +1239,6 @@ export class HedgeController {
       this.stopIconCross?.classList.add("hidden");
       if (this.labelSyncButtonText) this.labelSyncButtonText.textContent = "Sync";
       this.labelLastSyncedAt?.classList.remove("hidden");
-      this.updateSlotStatusBadges();
 
       this.btnFullResync?.classList.remove("opacity-50", "pointer-events-none");
       this.btnHedgeExportCsv?.classList.remove("opacity-50", "pointer-events-none");
@@ -1246,15 +1269,12 @@ export class HedgeController {
       parseTradeForView(t, coreAccQuery, this.coreMarketMap),
     );
 
-    processTradesFundingHistory(this.rhParsedTrades, this.rhFunding);
-    processTradesFundingHistory(this.coreParsedTrades, this.coreFunding);
-
     sortParsedTradesChronologicalDesc(this.rhParsedTrades);
     sortParsedTradesChronologicalDesc(this.coreParsedTrades);
 
     const result = matchHedgeTrades(
-      this.rhParsedTrades,
-      this.coreParsedTrades,
+      periodTrades(this.rhParsedTrades, this.rhFunding, null),
+      periodTrades(this.coreParsedTrades, this.coreFunding, null),
       rhAccQuery,
       coreAccQuery,
       600,
@@ -1284,12 +1304,18 @@ export class HedgeController {
   private applyHedgeDateFilter(): void {
     this.hedgeDisplayLimit = 100;
     if (this.activeHedgeDateFilter) {
-      this.hedgePairs = this.allHedgePairs.filter((p) =>
-        isTradeInDateRange(p.rhTimestampMs, this.activeHedgeDateFilter),
+      // Filter the two legs before VWAP aggregation so an order or pair
+      // straddling a UTC boundary cannot move cash flows between periods.
+      const result = matchHedgeTrades(
+        periodTrades(this.rhParsedTrades, this.rhFunding, this.activeHedgeDateFilter),
+        periodTrades(this.coreParsedTrades, this.coreFunding, this.activeHedgeDateFilter),
+        this.rhAccountIndices,
+        this.coreAccountIndices,
+        600,
+        this.hedgeAggregateMode === "aggregated",
       );
-      this.unhedgedTrades = this.allUnhedgedTrades.filter((u) =>
-        isTradeInDateRange(u.timestampMs, this.activeHedgeDateFilter),
-      );
+      this.hedgePairs = result.pairs;
+      this.unhedgedTrades = result.unhedged;
     } else {
       this.hedgePairs = this.allHedgePairs;
       this.unhedgedTrades = this.allUnhedgedTrades;
@@ -1321,16 +1347,16 @@ export class HedgeController {
         ? this.coreAccountIndices[0]
         : (this.coreAccountIndex ?? null);
 
-    const rhTradesCount = this.activeHedgeDateFilter
-      ? this.rhRawTrades.filter((t) =>
-          isTradeInDateRange(normalizeTimestampMs(t.timestamp), this.activeHedgeDateFilter),
-        ).length
-      : this.rhRawTrades.length;
-    const coreTradesCount = this.activeHedgeDateFilter
-      ? this.coreRawTrades.filter((t) =>
-          isTradeInDateRange(normalizeTimestampMs(t.timestamp), this.activeHedgeDateFilter),
-        ).length
-      : this.coreRawTrades.length;
+    const countFills = (rows: ParsedTradeView[]) =>
+      rows.reduce(
+        (n, t) =>
+          isTradeInDateRange(t.timestampMs, this.activeHedgeDateFilter)
+            ? n + (t.fillsCount ?? 1)
+            : n,
+        0,
+      );
+    const rhTradesCount = countFills(this.rhParsedTrades);
+    const coreTradesCount = countFills(this.coreParsedTrades);
 
     const rhFilteredWithdrawals = this.activeHedgeDateFilter
       ? this.rhWithdrawals.filter((w) =>
@@ -1357,74 +1383,21 @@ export class HedgeController {
         rhWithdrawals: rhFilteredWithdrawals,
         coreWithdrawals: coreFilteredWithdrawals,
       },
+      tradingPnl(
+        this.rhParsedTrades,
+        this.coreParsedTrades,
+        this.rhFunding,
+        this.coreFunding,
+        this.activeHedgeDateFilter,
+      ),
     );
 
-    this.updateHedgeFilterDiagnostics();
     this.updateHedgeExecutiveSummary();
     this.updateHedgeMarketSummary();
     this.applyHedgeFilter();
     this.updateHedgeDateFilterUi();
     this.onHedgeSelectionChanged();
     this.renderWeeklyPointsAnalysis();
-  }
-
-  /**
-   * Detects an incomplete position lifecycle (date-filter cut or an open
-   * position at the end of the loaded history) and compares pair-spread PnL
-   * with the exchange's realized PnL on the same subset.
-   *
-   * Lighter's `ask_account_pnl`/`bid_account_pnl` are GROSS price PnL
-   * (verified against ETH fills: 1486.82 - 1461.048 = 25.772, exactly the
-   * reported `ask_account_pnl`), so fees must not be subtracted here.
-   */
-  private updateHedgeFilterDiagnostics(): void {
-    this.hedgeFilterHasOpenExposure = false;
-    this.hedgePairRealizedDiff = 0;
-
-    // Use the same rows that are rendered. Filtering each leg independently
-    // by t.timestampMs produced false warnings for hedges crossing UTC midnight.
-    const reconciliation = reconcileHedgeRows(this.hedgePairs, this.unhedgedTrades);
-    this.hedgeFilterHasOpenExposure = reconciliation.hasOpenExposure;
-    this.hedgePairRealizedDiff = reconciliation.diffUsd;
-    this.hedgePerpFeesUsd = reconciliation.perpFeesUsd;
-
-    this.updateHedgeFilterWarning();
-  }
-
-  private updateHedgeFilterWarning(): void {
-    const el = this.hedgeFilterWarning;
-    if (!el) return;
-
-    if (this.selectedHedgeRowIds.size > 0) {
-      el.classList.add("hidden");
-      el.textContent = "";
-      return;
-    }
-
-    const reasons: string[] = [];
-    if (this.hedgeFilterHasOpenExposure) {
-      reasons.push(this.activeHedgeDateFilter ? "Filter split cycle" : "Open position");
-    }
-    // Lighter's public fills expose gross realized PnL; some account tiers may
-    // report net-of-fees. Suppress the warning only if either interpretation
-    // reconciles with the pair PnL.
-    const fees = this.hedgePerpFeesUsd;
-    const feeAdjustedDiff = Math.abs(this.hedgePairRealizedDiff - fees);
-    if (Math.abs(this.hedgePairRealizedDiff) > 0.05 && feeAdjustedDiff > 0.05) {
-      reasons.push(`Pair PnL ≠ realized by $${Math.abs(this.hedgePairRealizedDiff).toFixed(2)}`);
-    }
-
-    if (reasons.length === 0) {
-      el.classList.add("hidden");
-      el.textContent = "";
-      return;
-    }
-
-    el.textContent = `⚠️ ${reasons.join(" · ")}`;
-    el.title = this.activeHedgeDateFilter
-      ? "The selected period contains only part of a position cycle (open leg or a mismatch with realized PnL). Switch to All Time for full PnL."
-      : "The loaded history contains an open position or pair PnL diverges from realized PnL. The total PnL may be incomplete.";
-    el.classList.remove("hidden");
   }
 
   private updateHedgeMarketSummary(): void {
@@ -1564,7 +1537,9 @@ export class HedgeController {
     const hasTrades =
       this.allHedgePairs.length > 0 ||
       this.allUnhedgedTrades.length > 0 ||
-      this.rhParsedTrades.length > 0;
+      this.rhParsedTrades.length > 0 ||
+      this.rhFunding.length > 0 ||
+      this.coreFunding.length > 0;
 
     if (!hasTrades) {
       renderWeeklyPointsTable(
@@ -1607,6 +1582,7 @@ export class HedgeController {
       rhAccountIndices: this.rhAccountIndices,
       coreAccountIndices: this.coreAccountIndices,
       rhFundingHistory: this.rhFunding,
+      coreFundingHistory: this.coreFunding,
       rhWithdrawals: this.rhWithdrawals,
       coreWithdrawals: this.coreWithdrawals,
       nowMs: Date.now(),
@@ -1653,24 +1629,15 @@ export class HedgeController {
       ? trades.filter((t) => isTradeInDateRange(t.timestampMs, this.activeHedgeDateFilter))
       : trades;
 
-    let totalVolumeUsd = 0;
-    let realizedPnlUsd = 0;
-    let totalFeesUsd = 0;
-    let totalFundingUsd: number | null = null;
-    let hasFunding = false;
-
-    for (const t of filteredTrades) {
-      totalVolumeUsd += t.usdValue;
-      realizedPnlUsd += t.realizedPnl;
-      totalFeesUsd += t.feeUsd;
-      if (t.fundingUsd !== null && t.fundingUsd !== undefined) {
-        totalFundingUsd = (totalFundingUsd ?? 0) + t.fundingUsd;
-        hasFunding = true;
-      }
-    }
-
-    const unhedgedCount = this.unhedgedTrades.filter((u) => u.network === network).length;
     const fundingHistory = isRh ? this.rhFunding : this.coreFunding;
+    const { total } = accountPnl(
+      isRh ? "rh" : "mainnet",
+      trades,
+      fundingHistory,
+      this.activeHedgeDateFilter,
+    );
+    const totalVolumeUsd = filteredTrades.reduce((sum, t) => sum + t.usdValue, 0);
+    const unhedgedCount = this.unhedgedTrades.filter((u) => u.network === network).length;
     const oiResult = calculateAccountAverageOi(
       trades,
       this.activeHedgeDateFilter,
@@ -1705,11 +1672,11 @@ export class HedgeController {
       accountIndex,
       accountIndices: accountIndices.length > 0 ? accountIndices : undefined,
       network,
-      tradesCount: filteredTrades.length,
+      tradesCount: filteredTrades.reduce((n, t) => n + (t.fillsCount ?? 1), 0),
       totalVolumeUsd,
-      realizedPnlUsd,
-      totalFeesUsd,
-      totalFundingUsd: hasFunding ? totalFundingUsd : null,
+      realizedPnlUsd: total.realized,
+      totalFeesUsd: total.fees,
+      totalFundingUsd: total.funding,
       totalWithdrawalsUsd,
       totalWithdrawalFeesUsd,
       withdrawalsCount: filteredWithdrawals.length,
@@ -2214,7 +2181,6 @@ export class HedgeController {
 
     if (this.selectedHedgeRowIds.size === 0) {
       updateHedgeSelectionMetrics(null, this.hedgeSelectionMetricElements);
-      this.updateHedgeFilterWarning();
       return;
     }
 
@@ -2231,9 +2197,6 @@ export class HedgeController {
 
     const selMetrics = calculateSelectedHedgeMetrics(selPairs, selUnhedged);
     updateHedgeSelectionMetrics(selMetrics, this.hedgeSelectionMetricElements);
-    // The warning describes the whole table; it would be stale under a
-    // selected-rows NET PNL.
-    this.hedgeFilterWarning?.classList.add("hidden");
   }
 
   private updateHeaderCheckboxState(): void {

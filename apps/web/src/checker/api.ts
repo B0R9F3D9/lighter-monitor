@@ -783,9 +783,9 @@ export function parseTradeForView(
     (typeof rawFeeValue === "string" && rawFeeValue.trim() === "")
       ? NaN
       : Number(rawFeeValue);
-  const feeKnown = Number.isFinite(numericFee);
+  const feeKnown = trade.recoveredFeeUsd != null || Number.isFinite(numericFee);
   const usdValue = parseFloat(trade.usd_amount) || 0;
-  const feeUsd = feeKnown ? parseFeeUsd(numericFee, usdValue) : 0;
+  const feeUsd = trade.recoveredFeeUsd ?? (feeKnown ? parseFeeUsd(numericFee, usdValue) : 0);
 
   const symbol = marketMap?.get(Number(trade.market_id)) || `#${trade.market_id}`;
   const timestampMs = normalizeTimestampMs(trade.timestamp);
@@ -800,7 +800,7 @@ export function parseTradeForView(
       : txHash;
 
   const tradeId = trade.trade_id_str || String(trade.trade_id);
-  const tradeIdNum = Number(trade.trade_id_str || trade.trade_id) || 0;
+  const tradeIdNum = Number(trade.trade_id_str) || trade.trade_id || 0;
   const searchIndex = `${symbol} ${side} ${role} ${tradeId} ${txHash}`.toLowerCase();
 
   let fundingUsd: number | null = null;
@@ -814,6 +814,7 @@ export function parseTradeForView(
 
   return {
     raw: trade,
+    fillsCount: trade.recoveredFills,
     tradeId,
     tradeIdNum,
     userAccountId,

@@ -412,7 +412,7 @@ export function renderHedgeTable(
       <td colspan="13" class="py-12 text-center text-terminal-muted">
         <div class="flex flex-col items-center justify-center gap-1.5 font-sans">
           <span class="text-terminal-secondary font-medium">No hedge pairs to display</span>
-          <span class="text-[11px] text-terminal-muted">Configure Read-Only tokens above and click "Sync New Data" to compare and audit your hedge efficiency.</span>
+          <span class="text-[11px] text-terminal-muted">Check your filters or click Sync to load new trades.</span>
         </div>
       </td>
     `;
@@ -562,15 +562,10 @@ export function updateHedgeExecutiveMetrics(
     }
     const fund = metrics.totalFundingUsd ?? 0;
     const fundSign = fund > 0.0001 ? "+" : "";
-    const slipSign = metrics.totalPricePnlUsd > 0.0001 ? "+" : "";
-    const unhedgedPnl = metrics.unhedgedRealizedPnlUsd ?? 0;
-    const unhedgedStr =
-      Math.abs(unhedgedPnl) > 0.0001
-        ? ` + Unhedged PnL: ${unhedgedPnl > 0 ? "+" : ""}${formatMoney(unhedgedPnl)}`
-        : "";
+    const realized = metrics.totalNetPnlUsd - fund + metrics.totalFeesUsd;
     const wFeeTotal = metrics.totalWithdrawalFeesUsd ?? 0;
     const wStr = wFeeTotal > 0.0001 ? ` · Withdraw fees (separate): ${formatFee(wFeeTotal)}` : "";
-    elements.netPnl.title = `Net PnL: ${sign}${formatMoney(metrics.totalNetPnlUsd)} = Slippage: ${slipSign}${formatMoney(metrics.totalPricePnlUsd)}${unhedgedStr} + Funding: ${fundSign}${formatMoney(fund)} - Fees: ${formatFee(metrics.totalFeesUsd)}${wStr}`;
+    elements.netPnl.title = `Net PnL: ${sign}${formatMoney(metrics.totalNetPnlUsd)} = Realized: ${formatMoney(realized)} + Funding: ${fundSign}${formatMoney(fund)} - Fees: ${formatFee(metrics.totalFeesUsd)}${wStr}`;
   }
 
   if (elements.pnlBps) {
@@ -595,8 +590,7 @@ export function updateHedgeExecutiveMetrics(
   }
 
   if (elements.fees) {
-    const feeSuffix = metrics.hasUnknownFees ? "*" : "";
-    elements.fees.textContent = `${formatFee(metrics.totalFeesUsd)}${feeSuffix}`;
+    elements.fees.textContent = formatFee(metrics.totalFeesUsd);
     elements.fees.className =
       metrics.totalFeesUsd > 0.0001
         ? "font-bold text-white tabular-nums"
@@ -1031,13 +1025,8 @@ export function updateHedgeSelectionMetrics(
     }
     const fund = metrics.totalFundingUsd ?? 0;
     const fundSign = fund > 0.0001 ? "+" : "";
-    const slipSign = metrics.totalPricePnlUsd > 0.0001 ? "+" : "";
-    const unhedgedPnl = metrics.unhedgedRealizedPnlUsd ?? 0;
-    const unhedgedStr =
-      Math.abs(unhedgedPnl) > 0.0001
-        ? ` + Unhedged PnL: ${unhedgedPnl > 0 ? "+" : ""}${formatMoney(unhedgedPnl)}`
-        : "";
-    elements.netPnl.title = `Net PnL: ${sign}${formatMoney(metrics.totalNetPnlUsd)} = Slippage: ${slipSign}${formatMoney(metrics.totalPricePnlUsd)}${unhedgedStr} + Funding: ${fundSign}${formatMoney(fund)} - Fees: ${formatFee(metrics.totalFeesUsd)}`;
+    const realized = metrics.totalNetPnlUsd - fund + metrics.totalFeesUsd;
+    elements.netPnl.title = `Net PnL: ${sign}${formatMoney(metrics.totalNetPnlUsd)} = Realized: ${formatMoney(realized)} + Funding: ${fundSign}${formatMoney(fund)} - Fees: ${formatFee(metrics.totalFeesUsd)}`;
   }
 
   if (elements.pnlBps) {
@@ -1059,8 +1048,7 @@ export function updateHedgeSelectionMetrics(
   }
 
   if (elements.fees) {
-    const feeSuffix = metrics.hasUnknownFees ? "*" : "";
-    elements.fees.textContent = `${formatFee(metrics.totalFeesUsd)}${feeSuffix}`;
+    elements.fees.textContent = formatFee(metrics.totalFeesUsd);
     elements.fees.className =
       metrics.totalFeesUsd > 0.0001
         ? "font-bold text-white tabular-nums"
@@ -1352,7 +1340,7 @@ export function renderMarketSummaryCards(
           <th class="h-8 py-0 px-2 sm:px-3 font-semibold text-right cursor-pointer hover:text-white whitespace-nowrap" data-sort="feeUsd" title="Trading fees (RH + Core)">
             Fees ${renderSortIndicator("feeUsd")}
           </th>
-          <th class="h-8 py-0 px-2 sm:px-3 font-semibold text-right cursor-pointer hover:text-white whitespace-nowrap" data-sort="netPnlUsd" title="Net PnL = Slippage + Unhedged PnL + Funding - Fees">
+          <th class="h-8 py-0 px-2 sm:px-3 font-semibold text-right cursor-pointer hover:text-white whitespace-nowrap" data-sort="netPnlUsd" title="Net PnL = Realized PnL + Funding - Fees">
             Net PnL ${renderSortIndicator("netPnlUsd")}
           </th>
         </tr>

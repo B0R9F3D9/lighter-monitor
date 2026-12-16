@@ -253,7 +253,7 @@
       <!-- 1. SYNC & CREDENTIALS CONTROL BAR -->
       <section
         id="syncControlBar"
-        class="relative bg-terminal-surface border border-terminal-border rounded px-3 py-2 text-xs overflow-hidden"
+        class="group relative bg-terminal-surface border border-terminal-border rounded px-3 py-2 text-xs overflow-hidden"
       >
         <div
           class="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-4 min-w-0"
@@ -261,16 +261,17 @@
           <!-- Left: Live Sync Status Message -->
           <div
             id="syncStatusTicker"
-            class="flex items-center gap-2 text-[11px] text-terminal-muted select-text cursor-text min-w-0"
+            class="flex items-center gap-2 text-[11px] text-terminal-muted group-data-[status=resync]:text-terminal-secondary group-data-[status=partial]:text-terminal-secondary group-data-[status=error]:text-terminal-secondary select-text cursor-text min-w-0"
           >
-            <span class="w-1.5 h-1.5 rounded-full bg-terminal-emerald shrink-0"></span>
-            <span id="syncStatusMessage" class="select-text cursor-text truncate"
+            <span
+              class="w-1.5 h-1.5 rounded-full bg-terminal-emerald shrink-0 group-data-[status=resync]:bg-terminal-amber group-data-[status=partial]:bg-terminal-amber group-data-[status=error]:bg-terminal-coral group-data-[status=cancelled]:bg-terminal-muted"
+            ></span>
+            <span
+              id="syncStatusMessage"
+              role="status"
+              class="min-w-0 wrap-anywhere group-data-[status=busy]:truncate"
               >Ready to analyze or sync data.</span
             >
-            <span
-              id="syncDurationLabel"
-              class="text-terminal-muted/70 text-[10px] select-text cursor-text shrink-0"
-            ></span>
           </div>
 
           <!-- Right: Sync Action Buttons -->
@@ -280,7 +281,7 @@
               id="btnSyncNewData"
               type="button"
               class="px-2.5 py-1 rounded bg-terminal-emerald/20 border border-terminal-emerald/50 hover:bg-terminal-emerald/30 text-terminal-emerald hover:text-white font-bold transition cursor-pointer select-none flex items-center gap-1.5 text-xs shadow-xs"
-              title="Fetch only new trades and funding since last sync (~200ms)"
+              title="Check for new trades, funding and withdrawals"
             >
               <svg
                 id="syncIconSpin"
@@ -320,8 +321,10 @@
             <button
               id="btnFullResync"
               type="button"
-              class="px-2.5 py-1 rounded bg-terminal-bg border border-terminal-border hover:border-terminal-muted text-terminal-secondary hover:text-white transition cursor-pointer select-none text-xs flex items-center gap-1.5"
-              title="Re-download full trade history (up to 150k trades) into IndexedDB"
+              class="px-2.5 py-1 rounded bg-terminal-bg border border-terminal-border hover:border-terminal-muted text-terminal-secondary hover:text-white group-data-[status=resync]:border-terminal-amber/50 group-data-[status=resync]:bg-terminal-amber/10 group-data-[status=resync]:text-terminal-amber group-data-[status=resync]:hover:bg-terminal-amber/20 transition cursor-pointer select-none text-xs flex items-center gap-1.5"
+              title="Check saved history against Lighter and recover missing records"
+              aria-haspopup="dialog"
+              aria-controls="modalConfirmFullResync"
             >
               <svg
                 class="w-3.5 h-3.5 text-current shrink-0"
@@ -659,10 +662,6 @@
                 class="font-mono font-bold text-sm text-terminal-muted tabular-nums select-text cursor-text mt-0.5"
                 >$0.00</span
               >
-              <span
-                id="leadHedgeFilterWarning"
-                class="hidden text-[9px] text-terminal-coral font-sans leading-tight max-w-40"
-              ></span>
             </div>
 
             <!-- Slippage -->
@@ -1320,7 +1319,7 @@
                   <th
                     class="py-2 px-2 font-semibold text-right cursor-pointer hover:text-white whitespace-nowrap"
                     data-sort="netPnl"
-                    title="Net PnL (Gross Slippage PnL in parentheses for pairs; Realized PnL for unhedged trades)"
+                    title="Realized PnL plus funding minus trading fees. Slippage is shown separately in parentheses."
                   >
                     Hedge PnL
                     <span
@@ -1356,8 +1355,7 @@
                     <div class="flex flex-col items-center justify-center gap-1.5 font-sans">
                       <span class="text-terminal-secondary font-medium">No hedge pairs loaded</span>
                       <span class="text-[11px] text-terminal-muted">
-                        Configure Read-Only tokens above and click "Sync New Data" to calculate
-                        round-trip hedge efficiency.
+                        Add read-only tokens in Credentials, then click Sync.
                       </span>
                     </div>
                   </td>
@@ -1386,6 +1384,10 @@
     <!-- CONFIRM FULL RESYNC MODAL -->
     <div
       id="modalConfirmFullResync"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="resyncTitle"
+      aria-describedby="resyncDescription"
       class="hidden fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 select-none"
     >
       <div
@@ -1398,10 +1400,11 @@
         <div
           class="p-3 border-b border-terminal-border flex items-center justify-between bg-terminal-bg/50"
         >
-          <span class="text-white font-bold text-xs">Confirm Resync</span>
+          <span id="resyncTitle" class="text-white font-bold text-xs">Resync account history?</span>
           <button
             id="btnCloseFullResyncModal"
             type="button"
+            aria-label="Close"
             class="text-terminal-muted hover:text-white p-1 text-xs cursor-pointer select-none transition"
             title="Close (Esc)"
           >
@@ -1409,13 +1412,14 @@
           </button>
         </div>
         <div
-          class="p-4 space-y-2.5 text-terminal-secondary leading-relaxed select-text cursor-text"
+          id="resyncDescription"
+          class="p-4 space-y-2 text-terminal-secondary leading-relaxed select-text cursor-text"
         >
-          <p>Are you sure you want to perform a <strong class="text-white">Resync</strong>?</p>
-          <p class="text-[11px] text-terminal-muted">
-            This will purge locally cached trades and funding records for the active accounts in
-            IndexedDB, then re-download your full trade history from Lighter.
+          <p>
+            Checker will refresh trades, funding payments and withdrawals from Lighter, then
+            recalculate PnL for the active accounts.
           </p>
+          <p class="text-[11px]">Your saved history will be preserved.</p>
         </div>
         <div
           class="p-3 border-t border-terminal-border bg-terminal-bg/40 flex items-center justify-end gap-2"

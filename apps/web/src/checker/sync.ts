@@ -1,11 +1,12 @@
 import {
-  clearAccountRecords,
+  getStoredHistory,
   normalizeTimestampMs,
   saveAccountMeta,
   upsertFunding,
   upsertTrades,
   upsertWithdrawals,
 } from "./db";
+import { mergeTradeHistory, orderHistoryKey, validateOrder, type OrderHistory } from "./history";
 import type {
   AccountMetaRecord,
   AccountSyncState,
@@ -27,7 +28,7 @@ const ROW_CAP = 150000;
 const PAGE_LIMIT = 100;
 const ASSET_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 /** Bump when the local DB format/fee/funding semantics change. */
-export const SYNC_SCHEMA_VERSION = 2;
+export const SYNC_SCHEMA_VERSION = 3;
 
 export class AuthExpiredError extends Error {
   public readonly network: CheckerNetwork;
@@ -417,6 +418,11 @@ export class LighterSyncService {
       ),
     ]);
 
+    // A delta that never reaches the saved fill can hide a gap between the
+    // retained window and the cache. Reconcile it before advancing the cursor.
+    if (tradesResult.isPartial && tradesResult.trades.length > 0) {
+      return this.executeFullSync(meta, apiBase, fetchOptions, options, startTime);
+    }
     const newTrades = tradesResult.trades;
     const newFunding = fundingResult.funding;
     const newWithdrawals = withdrawalsResult.withdrawals;
@@ -552,7 +558,13 @@ export class LighterSyncService {
     let topmostTradeTs: number | undefined = undefined;
     let page = 0;
 
+    const cursors = new Set<string>();
     while (!reachedCutoff && newTrades.length < ROW_CAP) {
+      if (cursors.has(cursor)) {
+        isPartial = true;
+        break;
+      }
+      cursors.add(cursor);
       page++;
       const url =
         `${apiBase}/trades?market_type=all&account_index=${accountIndex}` +
@@ -564,7 +576,8 @@ export class LighterSyncService {
       assertApiOk(data, network);
       const list = data.trades || [];
       if (!Array.isArray(list) || list.length === 0) {
-        reachedCutoff = true;
+        isPartial = latestTradeId != null || latestTradeTs != null;
+        reachedCutoff = !isPartial;
         break;
       }
 
@@ -583,7 +596,7 @@ export class LighterSyncService {
           reachedCutoff = true;
           break;
         }
-        if (latestTradeTs != null && tsMs < latestTradeTs - 5000) {
+        if (latestTradeId == null && latestTradeTs != null && tsMs < latestTradeTs - 5000) {
           reachedCutoff = true;
           break;
         }
@@ -616,7 +629,8 @@ export class LighterSyncService {
 
       const nextCur = data.next_cursor;
       if (!nextCur || nextCur === cursor) {
-        reachedCutoff = true;
+        isPartial = latestTradeId != null || latestTradeTs != null || Boolean(nextCur);
+        reachedCutoff = !isPartial;
         break;
       }
       cursor = nextCur;
@@ -923,6 +937,33 @@ export class LighterSyncService {
     return null;
   }
 
+  private async fetchOrderHistory(meta: AccountMetaRecord, apiBase: string, signal?: AbortSignal) {
+    const orders = new Map<string, OrderHistory>();
+    const cursors = new Set<string>();
+    let cursor = "";
+    do {
+      if (cursors.has(cursor) || orders.size >= ROW_CAP) {
+        throw new Error("Incomplete order history");
+      }
+      cursors.add(cursor);
+      const url =
+        `${apiBase}/aggregatedTrades?account_index=${meta.accountIndex}&limit=1000` +
+        (cursor ? `&cursor=${encodeURIComponent(cursor)}` : "");
+      const response = await fetchWithRetry(url, { credentials: "omit", signal }, meta.network);
+      const data = await response.json();
+      assertApiOk(data, meta.network);
+      if (!Array.isArray(data.trades) || (cursor && !data.trades.length)) {
+        throw new Error("Missing order history page");
+      }
+      for (const order of data.trades as OrderHistory[]) {
+        validateOrder(order, meta.accountIndex);
+        orders.set(orderHistoryKey(order), order);
+      }
+      cursor = data.next_cursor || "";
+    } while (cursor);
+    return Array.from(orders.values());
+  }
+
   /**
    * Initial / Full Sync: downloads full history up to ROW_CAP (150,000 trades), position funding, and withdrawals.
    */
@@ -946,7 +987,8 @@ export class LighterSyncService {
     let topmostTradeId: number | undefined = undefined;
     let topmostTradeTs: number | undefined = undefined;
 
-    // 1. Fetch complete trades history with prefetch pipeline
+    // /trades may stop after the latest fills, even with no API error.
+    const cursors = new Set<string>();
     while (totalTradesCount < ROW_CAP) {
       page++;
       const url =
@@ -960,11 +1002,7 @@ export class LighterSyncService {
       const list = data.trades || [];
       if (!Array.isArray(list) || list.length === 0) break;
 
-      if (page === 1) {
-        await clearAccountRecords(accountKey);
-      }
-
-      const pageTrades: LighterTrade[] = [];
+      const previousCount = allTrades.length;
       for (let i = 0; i < list.length; i++) {
         const rawTrade = list[i];
         const tid = Number(rawTrade.trade_id_str || rawTrade.trade_id);
@@ -977,15 +1015,14 @@ export class LighterSyncService {
 
         if (!seenIds.has(tid)) {
           seenIds.add(tid);
-          const slimmed = slimTrade(rawTrade);
-          pageTrades.push(slimmed);
-          allTrades.push(slimmed);
+          allTrades.push(slimTrade(rawTrade));
         }
       }
 
-      totalTradesCount += pageTrades.length;
-      if (pageTrades.length > 0) {
-        await upsertTrades(accountKey, pageTrades);
+      totalTradesCount = allTrades.length;
+      if (totalTradesCount === previousCount) {
+        tradesComplete = false;
+        break;
       }
 
       options.onProgress?.({
@@ -999,13 +1036,39 @@ export class LighterSyncService {
       });
 
       const nextCur = data.next_cursor;
-      if (!nextCur || nextCur === cursor) break;
+      if (!nextCur) break;
+      if (cursors.has(nextCur)) {
+        tradesComplete = false;
+        break;
+      }
+      cursors.add(nextCur);
       cursor = nextCur;
     }
 
-    if (totalTradesCount >= ROW_CAP) {
+    const cached = await getStoredHistory(accountKey);
+    const raw = [...allTrades, ...cached.raw.filter((t) => !seenIds.has(t.trade_id))];
+    const previous = mergeTradeHistory(raw, cached.orders, accountIndex);
+    let orders: OrderHistory[] | undefined;
+    totalTradesCount = previous.fillCount;
+    try {
+      const snapshot = await this.fetchOrderHistory(meta, apiBase, options.signal);
+      const merged = mergeTradeHistory(raw, snapshot, accountIndex);
+      // A shorter or shifted snapshot must not evict already recovered history.
+      const keys = new Set(snapshot.map(orderHistoryKey));
+      const retainsHistory = previous.requiredOrders.every((o) => keys.has(orderHistoryKey(o)));
+      if (merged.complete && retainsHistory && merged.fillCount >= previous.fillCount) {
+        orders = merged.requiredOrders;
+        totalTradesCount = merged.fillCount;
+      } else {
+        tradesComplete = false;
+      }
+    } catch (error) {
+      if (options.signal?.aborted) throw error;
+      // Preserve the last known good snapshot when the secondary API is down.
       tradesComplete = false;
     }
+    options.signal?.throwIfAborted();
+    await upsertTrades(accountKey, allTrades, orders);
 
     // 2. Fetch full hourly funding history
     const allFunding: PositionFundingRecord[] = [];
@@ -1075,7 +1138,11 @@ export class LighterSyncService {
         });
 
         const nextCur = data.next_cursor || data.cursor;
-        if (!nextCur || nextCur === fundCursor) break;
+        if (!nextCur) break;
+        if (nextCur === fundCursor) {
+          fundingComplete = false;
+          break;
+        }
         fundCursor = nextCur;
       } catch (err) {
         if (err instanceof AuthExpiredError) throw err;
@@ -1206,14 +1273,15 @@ export class LighterSyncService {
     });
 
     // 5. ATOMIC Meta Cursor Save
+    options.signal?.throwIfAborted();
     const isFullHistoryPartial = !tradesComplete || !fundingComplete || !withdrawalsComplete;
     const isHistoryPartial = isFullHistoryPartial;
     const updatedSyncState: AccountSyncState = {
-      latestTradeId: topmostTradeId,
-      latestTradeTs: topmostTradeTs,
-      latestFundingTs: topmostFundingTs,
-      latestWithdrawId: topmostWithdrawId,
-      latestWithdrawTs: topmostWithdrawTs,
+      latestTradeId: topmostTradeId ?? meta.syncState?.latestTradeId,
+      latestTradeTs: topmostTradeTs ?? meta.syncState?.latestTradeTs,
+      latestFundingTs: fundingComplete ? topmostFundingTs : meta.syncState?.latestFundingTs,
+      latestWithdrawId: withdrawalsComplete ? topmostWithdrawId : meta.syncState?.latestWithdrawId,
+      latestWithdrawTs: withdrawalsComplete ? topmostWithdrawTs : meta.syncState?.latestWithdrawTs,
       // A completed full pass makes delta sync usable even if a safety cap
       // left older rows missing. The persistent partial flag warns the user;
       // otherwise >ROW_CAP accounts loop in Full Sync forever.
@@ -1244,7 +1312,7 @@ export class LighterSyncService {
       count: totalTradesCount,
       progressPercent: 100,
       message: isHistoryPartial
-        ? `Full sync stopped at a safety cap: ${totalTradesCount.toLocaleString()} trades (history partial)`
+        ? `History incomplete. Loaded ${totalTradesCount.toLocaleString()} trades.`
         : `Full sync complete: ${totalTradesCount.toLocaleString()} trades (${(durationMs / 1000).toFixed(1)}s)`,
     });
 

@@ -1,4 +1,5 @@
 import { describe, expect, it, beforeEach } from "bun:test";
+import { parseTradeForView } from "../src/checker/api";
 import {
   clearAccount,
   clearAccountRecords,
@@ -819,7 +820,7 @@ describe("Delta Sync Cutoff & Gap Safety Verification", () => {
         return {
           ok: true,
           status: 200,
-          json: async () => ({ code: 200, trades: [] }),
+          json: async () => ({ code: 200, trades: [{ trade_id: 100, timestamp: 1700000000000 }] }),
         };
       }
       if (url.includes("/account")) {
@@ -847,6 +848,111 @@ describe("Delta Sync Cutoff & Gap Safety Verification", () => {
       expect(updatedMeta?.syncState?.isFullHistoryPartial).toBe(true);
       expect(updatedMeta?.syncState?.isDeltaPartial).toBe(false);
       expect(updatedMeta?.syncState?.hasFullHistory).toBe(true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+describe("Full history reconciliation", () => {
+  const accountIndex = 42;
+  const meta: AccountMetaRecord = {
+    accountIndex,
+    accountKey: "rh:42",
+    network: "rh",
+    authToken: "test",
+  };
+  const start = Date.UTC(2026, 9, 16);
+  const fill = (id: number, order: number) =>
+    slimTrade({
+      trade_id: id,
+      timestamp: start + id * 1000,
+      market_id: 10,
+      ask_account_id: accountIndex,
+      ask_id_str: String(order),
+      is_maker_ask: true,
+      size: "1",
+      price: "100",
+      usd_amount: "100",
+      ask_account_pnl: "4",
+      maker_fee: 100,
+    });
+  const order = (id: number, first: number, last: number) => ({
+    account_index: accountIndex,
+    order_id: String(id),
+    market_id: 10,
+    market_kind: "perps",
+    type: "trade",
+    role: "maker",
+    is_ask: true,
+    first_trade_id: String(first),
+    last_trade_id: String(last),
+    first_timestamp: start + first * 1000,
+    last_timestamp: start + last * 1000,
+    fill_count: last - first + 1,
+    size: String(last - first + 1),
+    usd_amount: String(100 * (last - first + 1)),
+    pnl: String(4 * (last - first + 1)),
+    fee: "1",
+  });
+  it("preserves cached raw fills and funding, recovers a split order once, and survives failed resync", async () => {
+    setupMockIndexedDB();
+    await clearAccount(meta.accountKey);
+    await upsertTrades(meta.accountKey, [fill(1, 11)]);
+    await upsertFunding(meta.accountKey, [{ market_id: 10, timestamp: start, change: -2 }]);
+    const originalFetch = globalThis.fetch;
+    let mode = "complete";
+    const service = new LighterSyncService();
+    (globalThis as any).fetch = async (url: string) => {
+      const u = new URL(url);
+      const next = u.searchParams.has("cursor");
+      if (u.pathname.endsWith("/trades")) {
+        if (next && mode === "failed") return new Response("", { status: 400 });
+        return Response.json({
+          trades: next ? [] : [fill(5, 13), fill(4, 13)],
+          next_cursor: next ? "" : "next",
+        });
+      }
+      if (u.pathname.endsWith("/aggregatedTrades")) {
+        if (next && mode === "partial") return Response.json({ code: 500 });
+        return Response.json(
+          next
+            ? { trades: [order(12, 2, 2), order(11, 1, 1)] }
+            : { trades: [order(13, 3, 5)], next_cursor: "next" },
+        );
+      }
+      return Response.json({ code: 200 });
+    };
+    try {
+      for (mode of ["complete", "complete", "delta-gap", "partial"]) {
+        const result =
+          mode === "delta-gap"
+            ? await service.syncAccount({
+                ...meta,
+                syncState: { hasFullHistory: true, latestTradeId: 1, latestTradeTs: start + 1000 },
+              })
+            : await service.syncAccount(meta, { forceFullSync: true });
+        expect(result.isFullSync).toBe(true);
+        expect(result.isHistoryPartial).toBe(mode === "partial");
+        expect(result.totalTradesInDb).toBe(5);
+        const trades = await getAccountTrades(meta.accountKey);
+        expect(trades.map((t) => t.trade_id)).toEqual([5, 4, 3, 2, 1]);
+        expect(trades[2].recoveredFills).toBe(1);
+        expect(Number(trades[2].ask_account_pnl)).toBe(4);
+        expect(trades[2].recoveredFeeUsd).toBeCloseTo(0.98);
+        expect(parseTradeForView(trades[3], accountIndex).feeUsd).toBe(1);
+        expect(trades[4].trade_id_str).toBe("1");
+        expect(await getAccountFunding(meta.accountKey)).toHaveLength(1);
+      }
+      mode = "failed";
+      await expect(service.syncAccount(meta, { forceFullSync: true })).rejects.toThrow("HTTP 400");
+      expect(await getAccountTrades(meta.accountKey)).toHaveLength(5);
+      await upsertTrades(meta.accountKey, [fill(3, 13)]);
+      const loaded = await getAccountTrades(meta.accountKey);
+      expect(loaded).toHaveLength(5);
+      expect(loaded[2].recoveredFills).toBeUndefined();
+      await clearAccount(meta.accountKey);
+      expect(await getAccountTrades(meta.accountKey)).toHaveLength(0);
     } finally {
       globalThis.fetch = originalFetch;
     }
